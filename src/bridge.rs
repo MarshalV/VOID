@@ -1902,6 +1902,13 @@ impl Inner {
             self.note_inbound_peer(pid, &name);
         }
         if any {
+            if self.selected_chat.is_empty() {
+                let map = self.messages.lock();
+                if let Some(first) = map.keys().next().cloned() {
+                    drop(map);
+                    self.selected_chat = first;
+                }
+            }
             self.add_status("Получена офлайн-почта".into());
         }
     }
@@ -5445,6 +5452,7 @@ mod hex {
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 }
+
 
 
 
