@@ -2237,7 +2237,7 @@ impl Inner {
         let groups: Vec<GroupChat> = self.groups.values().cloned().collect();
         let left: Vec<String> = self.left_groups.iter().cloned().collect();
         let snap = self.group_mls.snapshot();
-        if let Err(e) = Storage::save(
+                if let Err(e) = Storage::save(
             key,
             &self.local_nickname,
             None,
@@ -2246,6 +2246,7 @@ impl Inner {
             Some(&self.void_bootstrap_strings),
             Some(&groups),
             Some(&left),
+            Some(&self.offline_mail_processed.iter().cloned().collect::<Vec<_>>()),
             snap.as_ref(),
         ) {
             warn!("VOID bridge: persist vault: {e}");
@@ -3840,7 +3841,7 @@ impl VoidRuntime {
                     network_bootstraps.iter().map(|m| m.to_string()).collect();
                 bootstraps = merge_bootstrap_string_lists(&bootstraps, &learned);
                 if bootstraps != storage.void_bootstraps {
-                    let _ = Storage::save(
+                                            let _ = Storage::save(
                         &master_arr,
                         &storage.nickname,
                         None,
@@ -3849,6 +3850,7 @@ impl VoidRuntime {
                         Some(&bootstraps),
                         None,
                         None,
+                        None,  // processed_offline_mail_ids
                         None,
                     );
                 }
@@ -3954,7 +3956,8 @@ impl VoidRuntime {
                     g.contact_queues = contact_queues.clone();
                     g.group_mls =
                         crate::group_mls::GroupMls::open(&my_id.to_string(), storage.mls_snapshot.as_ref());
-                    g.outbox_entries = outbox;
+                                        g.outbox_entries = outbox;
+                    g.offline_mail_processed = storage.processed_offline_mail_ids.into_iter().collect();
                     g.add_status("Vault разблокирован — сеть запущена".into());
                     if !g.peer_prekeys.is_empty() {
                         let cache: Vec<_> = g.peer_prekeys.iter().map(|(p, k)| (*p, *k)).collect();
@@ -4068,7 +4071,8 @@ impl VoidRuntime {
                     g.contact_queues = contact_queues;
                     g.group_mls =
                         crate::group_mls::GroupMls::open(&my_id.to_string(), storage.mls_snapshot.as_ref());
-                    g.outbox_entries = outbox;
+                                        g.outbox_entries = outbox;
+                    g.offline_mail_processed = storage.processed_offline_mail_ids.into_iter().collect();
                 }
             }
             VaultUnlockKind::CreateProfile => {
@@ -4079,7 +4083,7 @@ impl VoidRuntime {
                 let offline_identity = crate::offline_mail::identity_offline_secret(&local_key);
                 let my_id = PeerId::from(local_key.public());
                 let nickname = format!("User_{}", &my_id.to_string()[..4]);
-                Storage::save(
+                                Storage::save(
                     &master_arr,
                     &nickname,
                     Some(&local_key),
@@ -4088,6 +4092,7 @@ impl VoidRuntime {
                     None,
                     None,
                     None,
+                    None,  // processed_offline_mail_ids
                     None,
                 )
                 .map_err(|e| {
@@ -5440,3 +5445,7 @@ mod hex {
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 }
+
+
+
+

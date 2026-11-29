@@ -289,6 +289,7 @@ fn resolve_vault_bootstraps(
                 None,
                 None,
                 None,
+                None,  // processed_offline_mail_ids
             ) {
                 warn!("VOID: импорт void-bootstrap.txt → vault: {}", e);
             } else {
@@ -763,6 +764,7 @@ impl App {
                     None,
                     None,
                     None,
+                    None,  // processed_offline_mail_ids
                 ) {
                     let _ = std::fs::remove_file(Storage::KEY_FILE);
                     self.pending_unlock = Some(VaultUnlockState {
@@ -3519,6 +3521,7 @@ impl App {
             Some(&self.void_bootstrap_strings),
             Some(&self.groups_vec()),
             Some(&self.left_groups_vec()),
+            None,  // processed_offline_mail_ids
             self.group_mls.snapshot().as_ref(),
         ) {
             warn!("VOID: не удалось сохранить vault (записная книга): {}", e);
@@ -5288,3 +5291,7 @@ fn file_mail_message(
         group_id,
     }
 }
+
+
+
+

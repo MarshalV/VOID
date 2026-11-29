@@ -50,7 +50,10 @@ pub(crate) struct StorageData {
     pub(crate) groups: Vec<GroupChat>,
     /// Группы, из которых пользователь вышел (не показывать и не принимать сообщения).
     #[serde(default)]
-    pub(crate) left_groups: Vec<String>,
+        pub(crate) left_groups: Vec<String>,
+    /// IDs офлайн-почты, которые уже обработаны (сохраняются при выходе и загружаются при входе).
+    #[serde(default)]
+    pub(crate) processed_offline_mail_ids: Vec<String>,
     /// Состояние MLS-групп. Лежит в том же vault, под тем же мастер-ключом.
     #[serde(default)]
     pub(crate) mls_snapshot: Option<crate::group_mls::MlsSnapshot>,
@@ -73,7 +76,8 @@ impl Storage {
     const VAULT_ENTRY_ONE_ADDR_MAX: usize = 1024;
     const VAULT_BOOTSTRAPS_MAX: usize = 64;
     const VAULT_BOOTSTRAP_ONE_ADDR_MAX: usize = 1024;
-    const VAULT_GROUPS_MAX: usize = 512;
+        const VAULT_GROUPS_MAX: usize = 512;
+    const VAULT_PROCESSED_OFFLINE_MAIL_MAX: usize = 65536;
     const VAULT_LEFT_GROUPS_MAX: usize = 512;
 
     pub(crate) const FILE: &'static str = "vault.bin";
@@ -185,7 +189,7 @@ impl Storage {
                 || &raw[..Self::KEY_WRAP_MAGIC.len()] == Self::KEY_WRAP_MAGIC_V2.as_slice())
     }
 
-    pub(crate) fn save(
+        pub(crate) fn save(
         master_key: &[u8; 32],
         nickname: &str,
         keypair: Option<&libp2p::identity::Keypair>,
@@ -194,6 +198,7 @@ impl Storage {
         void_bootstraps: Option<&[String]>,
         groups: Option<&[GroupChat]>,
         left_groups: Option<&[String]>,
+        processed_offline_mail_ids: Option<&[String]>,
         mls_snapshot: Option<&crate::group_mls::MlsSnapshot>,
     ) -> Result<(), Box<dyn Error>> {
         let current_load = Self::load(master_key);
@@ -257,6 +262,14 @@ impl Storage {
                 .map(|c| c.left_groups.clone())
                 .unwrap_or_default()
         };
+                let processed_offline_mail_ids_vec: Vec<String> = if let Some(ids) = processed_offline_mail_ids {
+            ids.to_vec()
+        } else {
+            current_load
+                .as_ref()
+                .map(|c| c.processed_offline_mail_ids.clone())
+                .unwrap_or_default()
+        };
         let mls_snapshot = match mls_snapshot {
             Some(snap) => Some(snap.clone()),
             None => current_load
@@ -265,7 +278,7 @@ impl Storage {
                 .and_then(|c| c.mls_snapshot.clone()),
         };
 
-        let data = StorageData {
+                let data = StorageData {
             format_version: 2,
             nickname: nickname.to_string(),
             keypair_bytes,
@@ -274,6 +287,7 @@ impl Storage {
             void_bootstraps: void_bootstraps_vec,
             groups: groups_vec,
             left_groups: left_groups_vec,
+            processed_offline_mail_ids: processed_offline_mail_ids_vec,
             mls_snapshot,
         };
         let plaintext = serde_json::to_vec(&data)?;
@@ -399,6 +413,13 @@ impl Storage {
             if !crate::group::validate_group_chat(g) {
                 return Err(format!("vault: groups[{}] — некорректные данные", i).into());
             }
+        }
+                if s.processed_offline_mail_ids.len() > Self::VAULT_PROCESSED_OFFLINE_MAIL_MAX {
+            return Err(format!(
+                "vault: processed_offline_mail_ids больше {} записей",
+                Self::VAULT_PROCESSED_OFFLINE_MAIL_MAX
+            )
+            .into());
         }
         if s.left_groups.len() > Self::VAULT_LEFT_GROUPS_MAX {
             return Err(format!(
@@ -703,3 +724,9 @@ pub(crate) fn detect_vault_unlock_kind() -> Result<VaultUnlockKind, String> {
         ),
     }
 }
+
+
+
+
+
+
