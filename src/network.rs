@@ -7212,8 +7212,8 @@ pub async fn run_chat_network(
                                                 )
                                             });
                                             let envs = if own {
-                                                RelayMailbox::take_batch(
-                                                    &mut relay_mail_store,
+                                RelayMailbox::get_batch(
+                                    &relay_mail_store,
                                                     &recipient,
                                                     crate::relay_mailbox::DELIVER_BATCH_PLAIN_BYTES,
                                                 )
@@ -11262,3 +11262,4 @@ mod mailbox_onion_path_tests {
         assert!(onion_rt_mailbox_hops(mailbox, std::iter::once(mailbox)).is_none());
     }
 }
+
