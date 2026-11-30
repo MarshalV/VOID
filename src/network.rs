@@ -3091,7 +3091,13 @@ fn query_relay_mailbox(
             .filter(|p| *p != local_peer_id)
             .collect()
     };
-    if peers.is_empty() {
+    // Если нет bootstrap или соседних пиров - пытаемся через ANY connected peers (включая relay)
+    let peers_to_query = if peers.is_empty() {
+        swarm.connected_peers().copied().collect::<Vec<_>>()
+    } else {
+        peers
+    };
+    if peers_to_query.is_empty() {
         return false;
     }
     *last_query_at = Some(Instant::now());
@@ -3104,7 +3110,7 @@ fn query_relay_mailbox(
         nonce: [0u8; 32],
         sig: Vec::new(),
     };
-    for peer in peers {
+    for peer in peers_to_query {
         rr_send(swarm, &peer, packet.clone());
     }
     true
