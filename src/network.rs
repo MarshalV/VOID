@@ -1369,9 +1369,13 @@ fn dial_unconnected_contacts(
         {
             continue;
         }
-        contact_dial_at.insert(*pid, now);
-        if boot_live && hop_ready {
+        // До подтверждённого и устоявшегося Hop circuit dial ниже не делает
+        // сетевой попытки. Не тратим cooldown вхолостую, иначе контакты
+        // остаются «не в сети» ещё min_interval после готовности Hop.
+        let mut dial_attempted = false;
+        if boot_live && hop_ready && hop_ok_settled() {
             dial_peer_live_circuits(swarm, *pid, void_bootstraps, false);
+            dial_attempted = true;
         }
         // LAN/mDNS (без public ephemeral) — вторым заходом.
         let lan: Vec<Multiaddr> = addrs
@@ -1381,6 +1385,10 @@ fn dial_unconnected_contacts(
             .collect();
         if !lan.is_empty() {
             dial_peer_best_effort(swarm, *pid, lan, void_bootstraps);
+            dial_attempted = true;
+        }
+        if dial_attempted {
+            contact_dial_at.insert(*pid, now);
         }
     }
 }
@@ -3071,7 +3079,7 @@ fn query_relay_mailbox(
     local_peer_id: PeerId,
     bootstrap_peer_ids: &HashSet<PeerId>,
     last_query_at: &mut Option<Instant>,
-    _pending_challenges: &mut HashSet<libp2p::request_response::OutboundRequestId>,
+    pending_challenges: &mut HashSet<libp2p::request_response::OutboundRequestId>,
 ) -> bool {
     const MIN_GAP: Duration = Duration::from_millis(750);
     if last_query_at.is_some_and(|t| t.elapsed() < MIN_GAP) {
@@ -3101,17 +3109,17 @@ fn query_relay_mailbox(
         return false;
     }
     *last_query_at = Some(Instant::now());
-    // Слот PeerId: VOID_node отдаёт его на OfflineMailboxQuery { recipient },
-    // и только если TCP-пир — сам получатель. Очередь забирается отдельно,
-    // через QueueChallenge. MailboxChallenge этот диспетчер не разбирает.
-    let packet = V1Packet::OfflineMailboxQuery {
-        recipient: local_peer_id.to_string(),
-        ts: 0,
-        nonce: [0u8; 32],
-        sig: Vec::new(),
-    };
+    // Выдача ящика требует одноразового challenge и подписи владельца.
+    // Пустой OfflineMailboxQuery получает Ack, но не возвращает конверты.
     for peer in peers_to_query {
-        rr_send(swarm, &peer, packet.clone());
+        let request_id = rr_send(
+            swarm,
+            &peer,
+            V1Packet::MailboxChallengeRequest {
+                recipient: local_peer_id.to_string(),
+            },
+        );
+        pending_challenges.insert(request_id);
     }
     true
 }
