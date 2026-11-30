@@ -3109,8 +3109,28 @@ fn query_relay_mailbox(
         return false;
     }
     *last_query_at = Some(Instant::now());
-    // Выдача ящика требует одноразового challenge и подписи владельца.
-    // Пустой OfflineMailboxQuery получает Ack, но не возвращает конверты.
+    // Диспетчер (bootstrap) отдаёт слот PeerId на OfflineMailboxQuery { recipient }
+    // и только если TCP-пир — сам получатель. MailboxChallengeRequest он не
+    // разбирает и молча закрывает запрос, поэтому ждать от него challenge нельзя.
+    let boot: Vec<PeerId> = peers_to_query
+        .iter()
+        .copied()
+        .filter(|p| bootstrap_peer_ids.contains(p))
+        .collect();
+    if !boot.is_empty() {
+        let packet = V1Packet::OfflineMailboxQuery {
+            recipient: local_peer_id.to_string(),
+            ts: 0,
+            nonce: [0u8; 32],
+            sig: Vec::new(),
+        };
+        for peer in boot {
+            rr_send(swarm, &peer, packet.clone());
+        }
+        return true;
+    }
+    // Без диспетчера ящик держит сосед: он выдаёт только после одноразового
+    // challenge и подписи владельца. Пустой запрос здесь получает Ack.
     for peer in peers_to_query {
         let request_id = rr_send(
             swarm,
