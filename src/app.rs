@@ -1042,11 +1042,19 @@ impl App {
     }
 
     pub(crate) fn tick_offline_dht_publish(&mut self) {
+        // Недоставленное письмо раньше ждало только нового сообщения или
+        // перезапуска: после prekey miss повторной публикации не было.
+        const OUTBOX_RETRY: Duration = Duration::from_secs(60);
         if let Some(deadline) = self.offline_dht_publish_after {
             if Instant::now() >= deadline {
                 self.offline_dht_publish_after = None;
                 self.publish_outbox_to_dht();
+                if !self.outbox_entries.is_empty() {
+                    self.offline_dht_publish_after = Some(Instant::now() + OUTBOX_RETRY);
+                }
             }
+        } else if !self.outbox_entries.is_empty() {
+            self.offline_dht_publish_after = Some(Instant::now() + OUTBOX_RETRY);
         }
     }
 

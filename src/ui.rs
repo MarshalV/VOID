@@ -2486,6 +2486,8 @@ impl eframe::App for App {
             || self.voice_recorder.is_processing()
             || self.voice_recorder.has_ready()
             || !self.toasts.is_empty()
+            // Недоставленный outbox: нужен тик для повторной публикации.
+            || !self.outbox_entries.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         }

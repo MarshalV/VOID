@@ -2293,6 +2293,14 @@ fn publish_self_prekey(
         .put_record(record, kad::Quorum::One);
 }
 
+/// RequestId → bootstrap PeerId для нашего `PrekeyPut`: нужен, чтобы показать
+/// отказ ноды (раньше ответ игнорировался и публикация считалась успешной).
+type OutboundPrekeyPuts = HashMap<libp2p::request_response::OutboundRequestId, PeerId>;
+/// RequestId → bootstrap PeerId для `PrekeyGet` на свой же PeerId:
+/// подтверждаем, что нода реально сохранила ключ и отдаёт его.
+type OutboundPrekeySelfChecks =
+    HashMap<libp2p::request_response::OutboundRequestId, PeerId>;
+
 /// Put X25519 prekey on connected bootstrap nodes (offline seal without DHT/Hello).
 fn publish_self_prekey_to_bootstraps(
     swarm: &mut libp2p::Swarm<ChatBehaviour>,
@@ -2300,6 +2308,7 @@ fn publish_self_prekey_to_bootstraps(
     published: &crate::offline_mail::PublishedPrekey,
     opks: &[OneTimePrekey],
     bootstrap_peer_ids: &HashSet<PeerId>,
+    track: &mut OutboundPrekeyPuts,
 ) {
     if bootstrap_peer_ids.is_empty() {
         return;
@@ -2316,10 +2325,11 @@ fn publish_self_prekey_to_bootstraps(
         if !bootstrap_peer_ids.contains(&peer) {
             continue;
         }
-        let _ = swarm
+        let rid = swarm
             .behaviour_mut()
             .request_response
             .send_request(&peer, wire_out(&peer, packet.clone()));
+        track.insert(rid, peer);
     }
 }
 
@@ -2361,6 +2371,7 @@ fn republish_local_prekeys(
     local_key: &libp2p::identity::Keypair,
     local_peer_id: PeerId,
     bootstrap_peer_ids: &HashSet<PeerId>,
+    prekey_puts: &mut OutboundPrekeyPuts,
 ) {
     let Some(bundle) = crate::offline_mail::load_local_prekeys(
         local_key,
@@ -2375,6 +2386,7 @@ fn republish_local_prekeys(
         &bundle.published,
         &bundle.opks,
         bootstrap_peer_ids,
+        prekey_puts,
     );
 }
 
@@ -4773,6 +4785,10 @@ pub async fn run_chat_network(
         > = HashMap::new();
         let mut outbound_mailbox_stores: MailboxStoreTrack = HashMap::new();
         let mut outbound_prekey_gets: OutboundPrekeyGets = HashMap::new();
+        let mut outbound_prekey_puts: OutboundPrekeyPuts = HashMap::new();
+        let mut outbound_prekey_self_checks: OutboundPrekeySelfChecks = HashMap::new();
+        // Один статус на сессию: подтвердили ключ на ноде или пожаловались.
+        let mut prekey_self_check_reported: Option<bool> = None;
         let mut pending_mailbox_challenges: HashSet<
             libp2p::request_response::OutboundRequestId,
         > = HashSet::new();
@@ -4839,6 +4855,7 @@ pub async fn run_chat_network(
             &local_key,
             local_peer_id,
             &bootstrap_peer_ids,
+            &mut outbound_prekey_puts,
         );
         loop {
             tokio::select! {
@@ -5038,6 +5055,7 @@ pub async fn run_chat_network(
                         &local_key,
                         local_peer_id,
                         &bootstrap_peer_ids,
+                        &mut outbound_prekey_puts,
                     );
                 }
                 // ─── Tick: отправка очередных чанков с rate-limit ───────────
@@ -8267,6 +8285,35 @@ pub async fn run_chat_network(
                                         }
                                     }
                                     let response = response.packet;
+                                    // PrekeyPut → ответ. Раньше он игнорировался: если нода
+                                    // отклоняла ключ (подпись/срок/запись на диск), клиент
+                                    // считал публикацию успешной и молча ждал вечно.
+                                    if let Some(boot) = outbound_prekey_puts.remove(&request_id) {
+                                        let short_boot = boot.to_string();
+                                        let short_boot = &short_boot[..8.min(short_boot.len())];
+                                        if matches!(response, V1Packet::Ack) {
+                                            // Само-проверка: PrekeyGet на свой PeerId.
+                                            let rid = rr_send(
+                                                &mut swarm,
+                                                &boot,
+                                                V1Packet::PrekeyGet {
+                                                    peer_id: local_peer_id.to_string(),
+                                                },
+                                            );
+                                            outbound_prekey_self_checks.insert(rid, boot);
+                                        } else {
+                                            warn!(
+                                                "VOID: нода {} отклонила PrekeyPut (не Ack)",
+                                                short_boot
+                                            );
+                                            let _ = event_tx
+                                                .send(NetworkEvent::Status(format!(
+                                                    "❌ Нода {} отклонила prekey — офлайн-письма не уйдут",
+                                                    short_boot
+                                                )))
+                                                .await;
+                                        }
+                                    }
                                     let mailbox_challenge =
                                         pending_mailbox_challenges.remove(&request_id);
                                     let hop_only = onion_take_outbound(&request_id);
@@ -8540,6 +8587,53 @@ pub async fn run_chat_network(
                                             opk,
                                             kem_ek,
                                         } => {
+                                            // Само-проверка опубликованного prekey: нода
+                                            // должна отдать наш же ключ из своей записи.
+                                            if let Some(boot) =
+                                                outbound_prekey_self_checks.remove(&request_id)
+                                            {
+                                                let boot_s = boot.to_string();
+                                                let boot_s =
+                                                    &boot_s[..8.min(boot_s.len())];
+                                                let mine = peer_id
+                                                    .parse::<PeerId>()
+                                                    .ok()
+                                                    == Some(local_peer_id)
+                                                    && public_key == my_public_key_bytes;
+                                                if mine {
+                                                    if prekey_self_check_reported != Some(true) {
+                                                        prekey_self_check_reported = Some(true);
+                                                        let _ = event_tx
+                                                            .send(NetworkEvent::Status(
+                                                                format!(
+                                                                    "✅ Prekey на ноде {} — читается (opk: {}, kem: {})",
+                                                                    boot_s,
+                                                                    if opk.is_some() { "есть" } else { "нет" },
+                                                                    if kem_ek.is_empty() { "нет" } else { "есть" }
+                                                                ),
+                                                            ))
+                                                            .await;
+                                                    }
+                                                    debug!(
+                                                        "VOID: self prekey check OK on {}",
+                                                        boot_s
+                                                    );
+                                                } else {
+                                                    warn!(
+                                                        "VOID: self prekey check FAILED on {} (peer_id={}, pk_match={})",
+                                                        boot_s,
+                                                        peer_id,
+                                                        public_key == my_public_key_bytes
+                                                    );
+                                                    let _ = event_tx
+                                                        .send(NetworkEvent::Status(format!(
+                                                            "❌ Нода {} не отдаёт ваш prekey — офлайн-письма не уйдут",
+                                                            boot_s
+                                                        )))
+                                                        .await;
+                                                }
+                                                continue;
+                                            }
                                             if let Some((recipient, items, done)) =
                                                 outbound_prekey_gets.remove(&request_id)
                                             {
@@ -9252,6 +9346,36 @@ pub async fn run_chat_network(
                                 }
                             });
                             let _ = outbound_prekey_gets.remove(&request_id);
+                            // PrekeyPut не дошёл / нода не ответила: без этого
+                            // публикация ключа считалась успешной при любом исходе.
+                            if let Some(boot) = outbound_prekey_puts.remove(&request_id) {
+                                let boot_s = boot.to_string();
+                                let boot_s = &boot_s[..8.min(boot_s.len())];
+                                warn!(
+                                    "VOID: PrekeyPut не доставлен на ноду {}: {:?}",
+                                    boot_s, error
+                                );
+                                let _ = event_tx
+                                    .send(NetworkEvent::Status(format!(
+                                        "❌ Prekey не доставлен на ноду {} — офлайн-письма не запечатаются",
+                                        boot_s
+                                    )))
+                                    .await;
+                            }
+                            if let Some(boot) = outbound_prekey_self_checks.remove(&request_id) {
+                                let boot_s = boot.to_string();
+                                let boot_s = &boot_s[..8.min(boot_s.len())];
+                                warn!(
+                                    "VOID: само-проверка prekey не удалась на ноде {}: {:?}",
+                                    boot_s, error
+                                );
+                                let _ = event_tx
+                                    .send(NetworkEvent::Status(format!(
+                                        "⚠️ Нода {} не ответила на проверку prekey ({:?})",
+                                        boot_s, error
+                                    )))
+                                    .await;
+                            }
                             let _ = pending_mailbox_challenges.remove(&request_id);
                             let _ = onion_take_outbound(&request_id);
                             let was_chunk = outbound_chunk_requests.remove(&request_id);
@@ -9563,6 +9687,7 @@ pub async fn run_chat_network(
                                             &local_key,
                                             local_peer_id,
                                             &bootstrap_peer_ids,
+                                            &mut outbound_prekey_puts,
                                         );
                                         let mut rewritten = Vec::new();
                                         let next = if is_void_bootstrap_host(address) {
