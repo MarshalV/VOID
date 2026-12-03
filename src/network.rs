@@ -3124,11 +3124,10 @@ fn query_relay_mailbox(
     // Диспетчер (bootstrap) отдаёт слот PeerId на OfflineMailboxQuery { recipient }
     // и только если TCP-пир — сам получатель. MailboxChallengeRequest он не
     // разбирает и молча закрывает запрос, поэтому ждать от него challenge нельзя.
-    let boot: Vec<PeerId> = peers_to_query
-        .iter()
-        .copied()
-        .filter(|p| bootstrap_peer_ids.contains(p))
-        .collect();
+    let (boot, neighbours): (Vec<PeerId>, Vec<PeerId>) = peers_to_query
+        .into_iter()
+        .partition(|p| bootstrap_peer_ids.contains(p));
+    let mut sent = false;
     if !boot.is_empty() {
         let packet = V1Packet::OfflineMailboxQuery {
             recipient: local_peer_id.to_string(),
@@ -3137,13 +3136,20 @@ fn query_relay_mailbox(
             sig: Vec::new(),
         };
         for peer in boot {
+            let short = peer.to_string();
+            debug!(
+                "[mailbox] 📨 OfflineMailboxQuery → {}",
+                &short[..8.min(short.len())]
+            );
             rr_send(swarm, &peer, packet.clone());
+            sent = true;
         }
-        return true;
     }
-    // Без диспетчера ящик держит сосед: он выдаёт только после одноразового
-    // challenge и подписи владельца. Пустой запрос здесь получает Ack.
-    for peer in peers_to_query {
+    // Ящик может лежать и на соседе: отправитель всегда кладёт копию в свой
+    // `relay_mailbox` (`RelayMailbox::merge`) и отдаёт её только после
+    // одноразового challenge и подписи владельца. Раньше при подключённой
+    // ноде этот ящик не опрашивался вообще, и письмо оставалось там до истечения.
+    for peer in neighbours {
         let request_id = rr_send(
             swarm,
             &peer,
@@ -3152,8 +3158,9 @@ fn query_relay_mailbox(
             },
         );
         pending_challenges.insert(request_id);
+        sent = true;
     }
-    true
+    sent
 }
 
 fn query_relay_mailbox_with_bootstraps(
@@ -7263,9 +7270,9 @@ pub async fn run_chat_network(
                                                     mailbox_query_now(),
                                                 )
                                             });
-                                            let envs = if own {
-                                RelayMailbox::get_batch(
-                                    &relay_mail_store,
+                                                                                        let envs = if own {
+                                                RelayMailbox::take_batch(
+                                                    &mut relay_mail_store,
                                                     &recipient,
                                                     crate::relay_mailbox::DELIVER_BATCH_PLAIN_BYTES,
                                                 )
@@ -8771,6 +8778,12 @@ pub async fn run_chat_network(
                                             }
                                         }
                                         V1Packet::OfflineMailboxDeliver { envelopes } => {
+                                            debug!(
+                                                "[{}] 📬 OfflineMailboxDeliver от {}: {} конверт(ов)",
+                                                now,
+                                                &peer.to_string()[..8.min(peer.to_string().len())],
+                                                envelopes.len()
+                                            );
                                             if !envelopes.is_empty() {
                                                 let _ = event_tx
                                                     .send(NetworkEvent::OfflineMailbox(envelopes))
