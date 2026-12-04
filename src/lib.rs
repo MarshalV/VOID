@@ -10,6 +10,7 @@ pub(crate) mod chat_store;
 pub(crate) mod file_transfer;
 pub(crate) mod group_mls;
 pub(crate) mod hello_replay;
+pub(crate) mod logging;
 pub(crate) mod metadata_strip;
 pub(crate) mod network;
 pub(crate) mod offline_attach;
@@ -106,17 +107,21 @@ mod desktop {
             std::process::exit(code);
         }
 
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    tracing_subscriber::EnvFilter::new("warn")
-                }),
-            )
-            .try_init();
-
+        // Каталог данных нужен до логгера: файл лога лежит там же.
         if let Err(e) = init_storage_paths() {
             eprintln!("VOID: не удалось инициализировать каталог данных: {e}");
         }
+
+        // По умолчанию пишем debug наших модулей и warn от libp2p: иначе в
+        // файле либо ничего, либо тысячи строк yamux. RUST_LOG переопределяет.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    tracing_subscriber::EnvFilter::new("p2p_messenger=debug,libp2p=warn")
+                }),
+            )
+            .with_writer(crate::logging::LogSink::open(&crate::paths::data_dir()))
+            .try_init();
 
         let exe_path = std::env::current_exe().unwrap_or_default();
         #[allow(unused_variables)]
