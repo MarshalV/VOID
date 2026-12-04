@@ -2,15 +2,17 @@
 //!
 //! В release-сборке на Windows у процесса нет консоли
 //! (`windows_subsystem = "windows"`), поэтому вывод `tracing` без файла
-//! теряется целиком. Пишем в `<каталог данных>/void-client.log` и дублируем
-//! в stderr (в терминале он виден, в GUI — просто нет handle).
+//! теряется целиком. Пишем в `void-client.log` **рядом с исполняемым файлом**
+//! (там, где пользователь и ждёт лог), а если каталог только для чтения —
+//! откатываемся в каталог данных. Дублируем в stderr (в терминале видно,
+//! в GUI — просто нет handle).
 //!
 //! Файл ротируется по размеру: `void-client.log` → `void-client.log.1`,
 //! как `node.log` у ноды. Одна предыдущая сессия сохраняется.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const LOG_FILE: &str = "void-client.log";
@@ -24,9 +26,20 @@ pub(crate) struct LogSink {
 }
 
 impl LogSink {
-    /// Открывает лог в каталоге данных. Если файл не открылся (нет прав,
+    /// Лог рядом с клиентом: каталог `.exe`. Если он недоступен для записи
+    /// (Program Files, read-only образ), пишем в `fallback_dir` — каталог данных.
+    pub(crate) fn open(fallback_dir: &Path) -> Self {
+        let beside_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|dir| dir_is_writable(dir));
+        let dir = beside_exe.unwrap_or_else(|| fallback_dir.to_path_buf());
+        Self::open_in(&dir)
+    }
+
+    /// Открывает лог в конкретном каталоге. Если файл не открылся (нет прав,
     /// диск), остаётся только stderr — клиент из-за логов не падает.
-    pub(crate) fn open(dir: &Path) -> Self {
+    fn open_in(dir: &Path) -> Self {
         let path = dir.join(LOG_FILE);
         let rotated = rotate_if_big(&path);
         let file = OpenOptions::new()
@@ -44,6 +57,15 @@ impl LogSink {
         }
         Self { file }
     }
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".void_log_probe");
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    if ok {
+        let _ = std::fs::remove_file(&probe);
+    }
+    ok
 }
 
 fn rotate_if_big(path: &Path) -> bool {
@@ -89,6 +111,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -106,7 +129,7 @@ mod tests {
     #[test]
     fn writes_to_file_and_rotates() {
         let dir = temp_dir("write");
-        let mut sink = LogSink::open(&dir);
+        let mut sink = LogSink::open_in(&dir);
         sink.write_all(b"line one\n").unwrap();
         sink.flush().unwrap();
 
@@ -115,7 +138,7 @@ mod tests {
 
         // Раздутый лог уходит в .log.1, новый файл стартует пустым.
         std::fs::write(dir.join(LOG_FILE), vec![b'x'; MAX_BYTES as usize]).unwrap();
-        let mut rotated = LogSink::open(&dir);
+        let mut rotated = LogSink::open_in(&dir);
         rotated.write_all(b"line two\n").unwrap();
         rotated.flush().unwrap();
 

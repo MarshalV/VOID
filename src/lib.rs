@@ -126,6 +126,14 @@ mod desktop {
         let exe_path = std::env::current_exe().unwrap_or_default();
         #[allow(unused_variables)]
         let exe = exe_path.display().to_string();
+        // Первая строка сессии: по ней видно, какой сборкой запущен клиент
+        // на каждой машине (рассинхрон версий = EOF на стримах).
+        info!(
+            "VOID {} запущен: {} | data: {}",
+            env!("CARGO_PKG_VERSION"),
+            exe,
+            crate::paths::data_dir().display()
+        );
 
         #[cfg(target_os = "windows")]
         if env_flag_true("VOID_APPLY_FIREWALL_RULE") {
