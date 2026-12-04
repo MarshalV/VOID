@@ -13,12 +13,35 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const LOG_FILE: &str = "void-client.log";
 
 /// 5 МБ — примерно неделя `debug` при обычной переписке.
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+static INIT: OnceLock<()> = OnceLock::new();
+
+/// Включает запись лога в файл. Идемпотентно и вызывается из обоих входов:
+/// нативного GUI (`run()`) и Tauri (`VoidRuntime::new()`) — иначе Tauri-сборка
+/// (`app.exe`) молча живёт без лога.
+pub(crate) fn init() {
+    if INIT.get().is_some() {
+        return;
+    }
+    // По умолчанию debug наших модулей и warn от libp2p: иначе в файле либо
+    // ничего, либо тысячи строк yamux. RUST_LOG переопределяет.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| {
+                    tracing_subscriber::EnvFilter::new("p2p_messenger=debug,libp2p=warn")
+                }),
+        )
+        .with_writer(LogSink::open(&crate::paths::data_dir()))
+        .try_init();
+    let _ = INIT.set(());
+}
 
 #[derive(Clone)]
 pub(crate) struct LogSink {

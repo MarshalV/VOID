@@ -112,16 +112,7 @@ mod desktop {
             eprintln!("VOID: не удалось инициализировать каталог данных: {e}");
         }
 
-        // По умолчанию пишем debug наших модулей и warn от libp2p: иначе в
-        // файле либо ничего, либо тысячи строк yamux. RUST_LOG переопределяет.
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    tracing_subscriber::EnvFilter::new("p2p_messenger=debug,libp2p=warn")
-                }),
-            )
-            .with_writer(crate::logging::LogSink::open(&crate::paths::data_dir()))
-            .try_init();
+        crate::logging::init();
 
         let exe_path = std::env::current_exe().unwrap_or_default();
         #[allow(unused_variables)]

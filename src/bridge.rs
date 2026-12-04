@@ -2970,6 +2970,9 @@ pub struct VoidRuntime {
 
 impl VoidRuntime {
     pub fn new() -> Self {
+        // Tauri-сборка идёт мимо `run()`, поэтому лог в файл включаем здесь,
+        // иначе `app.exe` не оставляет логов вообще.
+        crate::logging::init();
         let handle = tokio::runtime::Handle::current();
         let (event_tx, event_rx) = mpsc::channel(1024);
         let (bridge_tx, bridge_rx) = std_mpsc::channel();
