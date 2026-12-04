@@ -2870,6 +2870,14 @@ fn dispatch_mailbox_stores(
                     continue;
                 }
             }
+            let ds = dest.to_string();
+            let mid = &env.message_id[..8.min(env.message_id.len())];
+            debug!(
+                "[mailbox] 📦 OfflineMailboxStore → {} (получатель {}, msg {})",
+                &ds[..8.min(ds.len())],
+                &recip[..8.min(recip.len())],
+                mid
+            );
             let rid = rr_send(swarm, &dest, packet);
             track_mailbox_rr(
                 rid,
@@ -3092,6 +3100,10 @@ fn query_relay_mailbox(
     bootstrap_peer_ids: &HashSet<PeerId>,
     last_query_at: &mut Option<Instant>,
     pending_challenges: &mut HashSet<libp2p::request_response::OutboundRequestId>,
+    pending_direct_queries: &mut HashMap<
+        libp2p::request_response::OutboundRequestId,
+        PeerId,
+    >,
 ) -> bool {
     const MIN_GAP: Duration = Duration::from_millis(750);
     if last_query_at.is_some_and(|t| t.elapsed() < MIN_GAP) {
@@ -3141,7 +3153,8 @@ fn query_relay_mailbox(
                 "[mailbox] 📨 OfflineMailboxQuery → {}",
                 &short[..8.min(short.len())]
             );
-            rr_send(swarm, &peer, packet.clone());
+            let rid = rr_send(swarm, &peer, packet.clone());
+            pending_direct_queries.insert(rid, peer);
             sent = true;
         }
     }
@@ -3171,6 +3184,10 @@ fn query_relay_mailbox_with_bootstraps(
     void_bootstraps: &[Multiaddr],
     last_query_at: &mut Option<Instant>,
     pending_challenges: &mut HashSet<libp2p::request_response::OutboundRequestId>,
+    pending_direct_queries: &mut HashMap<
+        libp2p::request_response::OutboundRequestId,
+        PeerId,
+    >,
 ) -> bool {
     dial_missing_bootstraps(swarm, bootstrap_peer_ids, void_bootstraps);
     query_relay_mailbox(
@@ -3180,6 +3197,7 @@ fn query_relay_mailbox_with_bootstraps(
         bootstrap_peer_ids,
         last_query_at,
         pending_challenges,
+        pending_direct_queries,
     )
 }
 
@@ -4799,6 +4817,12 @@ pub async fn run_chat_network(
         let mut pending_mailbox_challenges: HashSet<
             libp2p::request_response::OutboundRequestId,
         > = HashSet::new();
+        // Прямой `OfflineMailboxQuery` к диспетчеру: чтобы отличить «ящик пуст»
+        // (`Ack`) от «нода не ответила» (`OutFailure`) в логе.
+        let mut pending_direct_mailbox_queries: HashMap<
+            libp2p::request_response::OutboundRequestId,
+            PeerId,
+        > = HashMap::new();
         let mut lan_mailbox_challenges = ChallengeBook::new();
         let mut pending_relay = PendingRelayQueue::default();
         let mut pending_relay_gates: HashMap<(PeerId, PeerId), Arc<ActiveHandoff>> = HashMap::new();
@@ -4895,6 +4919,7 @@ pub async fn run_chat_network(
                                 &void_bootstraps,
                                 &mut last_mailbox_query_at,
                                 &mut pending_mailbox_challenges,
+                                &mut pending_direct_mailbox_queries,
                             );
                             if sent {
                                 query_contact_queues(
@@ -6582,6 +6607,7 @@ pub async fn run_chat_network(
                                     &bootstrap_peer_ids,
                                     &mut last_mailbox_query_at,
                                     &mut pending_mailbox_challenges,
+                                    &mut pending_direct_mailbox_queries,
                                 );
                                 query_contact_queues(
                                     &mut swarm,
@@ -8405,6 +8431,15 @@ pub async fn run_chat_network(
                                             }
                                         }
                                         V1Packet::Ack => {
+                                            if let Some(q_peer) =
+                                                pending_direct_mailbox_queries.remove(&request_id)
+                                            {
+                                                let qs = q_peer.to_string();
+                                                debug!(
+                                                    "[mailbox] 📭 Ack от {}: слот пуст (или не наш PeerId на этом TCP)",
+                                                    &qs[..8.min(qs.len())]
+                                                );
+                                            }
                                             if let Some((peer_id, message_id)) =
                                                 outbound_group_mls.remove(&request_id)
                                             {
@@ -8778,6 +8813,8 @@ pub async fn run_chat_network(
                                             }
                                         }
                                         V1Packet::OfflineMailboxDeliver { envelopes } => {
+                                            let _ =
+                                                pending_direct_mailbox_queries.remove(&request_id);
                                             debug!(
                                                 "[{}] 📬 OfflineMailboxDeliver от {}: {} конверт(ов)",
                                                 now,
@@ -9390,6 +9427,16 @@ pub async fn run_chat_network(
                                     .await;
                             }
                             let _ = pending_mailbox_challenges.remove(&request_id);
+                            if let Some(q_peer) =
+                                pending_direct_mailbox_queries.remove(&request_id)
+                            {
+                                let qs = q_peer.to_string();
+                                warn!(
+                                    "[mailbox] ❌ OfflineMailboxQuery к {} не дошёл: {:?}",
+                                    &qs[..8.min(qs.len())],
+                                    error
+                                );
+                            }
                             let _ = onion_take_outbound(&request_id);
                             let was_chunk = outbound_chunk_requests.remove(&request_id);
                             if let Some((_, tid, chunk_idx)) = was_chunk {
