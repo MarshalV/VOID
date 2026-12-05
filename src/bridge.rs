@@ -369,6 +369,7 @@ struct Inner {
     voice_preview_path: Option<String>,
     voice_preview_duration: Option<f32>,
     offline_dht_publish_after: Option<Instant>,
+    last_outbox_publish_at: Option<Instant>,
     last_group_sync_retry: Option<Instant>,
     offline_mail_processed: HashSet<String>,
     pending_offline_voice: HashMap<String, crate::offline_attach::ChunkBin>,
@@ -438,6 +439,7 @@ impl Inner {
             voice_preview_path: None,
             voice_preview_duration: None,
             offline_dht_publish_after: None,
+            last_outbox_publish_at: None,
             last_group_sync_retry: None,
             offline_mail_processed: HashSet::new(),
             pending_offline_voice: HashMap::new(),
@@ -1122,7 +1124,8 @@ impl Inner {
         self.persist_journal();
     }
 
-    fn publish_outbox_to_dht(&self) {
+    fn publish_outbox_to_dht(&mut self) {
+        self.last_outbox_publish_at = Some(Instant::now());
         let items = self.build_offline_publish_items();
         if items.is_empty() {
             return;
@@ -1135,6 +1138,17 @@ impl Inner {
                 warn!("VOID: PublishOfflineOutbox queue full/closed: {e}");
             }
         }
+    }
+
+    fn publish_outbox_throttled(&mut self) {
+        const COOLDOWN: Duration = Duration::from_secs(5);
+        if self
+            .last_outbox_publish_at
+            .is_some_and(|t| t.elapsed() < COOLDOWN)
+        {
+            return;
+        }
+        self.publish_outbox_to_dht();
     }
 
     fn ensure_peer_routed(&self, peer: PeerId) {
@@ -1693,6 +1707,23 @@ impl Inner {
         });
     }
 
+    fn reload_local_prekeys(&mut self) -> bool {
+        let Some(ref kp) = self.identity_key else {
+            return false;
+        };
+        let Some(pre) = crate::offline_mail::load_local_prekeys(
+            kp,
+            &crate::paths::data_file(crate::offline_mail::PREKEY_FILE),
+        ) else {
+            return false;
+        };
+        self.offline_prekey_secrets = pre.secrets;
+        self.offline_kem_dks = pre.kem_dks;
+        self.offline_opks = pre.opk_secrets;
+        self.spent_opk = pre.spent_opk;
+        true
+    }
+
     fn ingest_offline_mailbox(&mut self, envelopes: Vec<crate::offline_mail::OfflineEnvelope>) {
         let mut any = false;
         let mut inbound: Vec<(PeerId, String)> = Vec::new();
@@ -1707,44 +1738,70 @@ impl Inner {
             Vec<u8>,
             bool,
         )> = Vec::new();
+        let mut reloaded_prekeys = false;
         {
             let Some(secret_owned) = self.local_static.clone() else {
                 return;
             };
-            let secret = &secret_owned;
             let Some(local_pid) = self.local_peer_id else {
                 return;
             };
-            let spk_owned = self.offline_prekey_secrets.clone();
-            let spk_secrets: Vec<&crypto::StaticSecret> = spk_owned.iter().collect();
             let identity = self.offline_identity.clone();
-            let secrets: Vec<&crypto::StaticSecret> = identity
-                .iter()
-                .chain([secret])
-                .chain(spk_secrets.iter().copied())
-                .collect();
             for env in envelopes {
                 if self.offline_mail_processed.contains(&env.message_id) {
                     continue;
+                }
+                let mut open_attempt = {
+                    let spk_secrets: Vec<&crypto::StaticSecret> =
+                        self.offline_prekey_secrets.iter().collect();
+                    let secrets: Vec<&crypto::StaticSecret> = identity
+                        .iter()
+                        .chain([&secret_owned])
+                        .chain(spk_secrets.iter().copied())
+                        .collect();
+                    let kem_dks: Vec<&[u8]> =
+                        self.offline_kem_dks.iter().map(|d| d.as_slice()).collect();
+                    crate::offline_mail::open_with_opks(
+                        &secrets,
+                        &spk_secrets,
+                        &self.offline_opks,
+                        &self.spent_opk,
+                        &local_pid,
+                        &env,
+                        &kem_dks,
+                    )
+                };
+                // If network thread rotated SPK or replenished OPKs on disk while running,
+                // reload offline_prekey.bin once and retry decryption before dropping.
+                if open_attempt.is_err() && !reloaded_prekeys {
+                    reloaded_prekeys = true;
+                    if self.reload_local_prekeys() {
+                        let spk_secrets: Vec<&crypto::StaticSecret> =
+                            self.offline_prekey_secrets.iter().collect();
+                        let secrets: Vec<&crypto::StaticSecret> = identity
+                            .iter()
+                            .chain([&secret_owned])
+                            .chain(spk_secrets.iter().copied())
+                            .collect();
+                        let kem_dks: Vec<&[u8]> =
+                            self.offline_kem_dks.iter().map(|d| d.as_slice()).collect();
+                        open_attempt = crate::offline_mail::open_with_opks(
+                            &secrets,
+                            &spk_secrets,
+                            &self.offline_opks,
+                            &self.spent_opk,
+                            &local_pid,
+                            &env,
+                            &kem_dks,
+                        );
+                    }
                 }
                 let crate::offline_mail::OpenedEnvelope {
                     sender: from,
                     message_id: mid,
                     kind,
                     body: plaintext,
-                } = match crate::offline_mail::open_with_opks(
-                    &secrets,
-                    &spk_secrets,
-                    &self.offline_opks,
-                    &self.spent_opk,
-                    &local_pid,
-                    &env,
-                    &self
-                        .offline_kem_dks
-                        .iter()
-                        .map(|d| d.as_slice())
-                        .collect::<Vec<_>>(),
-                ) {
+                } = match open_attempt {
                     Ok(out) => {
                         if let Some(id) = out.spent_opk {
                             self.offline_opks.retain(|o| o.id != id);
@@ -1949,6 +2006,9 @@ impl Inner {
             }
         }
 
+        if !resend_cmds.is_empty() {
+            self.publish_outbox_throttled();
+        }
         if let Some(tx) = &self.command_tx {
             for peer in search_cmds {
                 let _ = tx.try_send(UICommand::EnsureChatSession(peer));
@@ -1958,9 +2018,6 @@ impl Inner {
                         let _ = tx.try_send(UICommand::DialPeer(peer, addrs.clone()));
                     }
                 }
-            }
-            if !resend_cmds.is_empty() {
-                self.publish_outbox_to_dht();
             }
             for (peer, text, message_id) in resend_cmds {
                 let _ = tx.try_send(UICommand::EnsureChatSession(peer));

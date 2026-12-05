@@ -2293,13 +2293,12 @@ fn publish_self_prekey(
         .put_record(record, kad::Quorum::One);
 }
 
-/// RequestId → bootstrap PeerId для нашего `PrekeyPut`: нужен, чтобы показать
-/// отказ ноды (раньше ответ игнорировался и публикация считалась успешной).
-type OutboundPrekeyPuts = HashMap<libp2p::request_response::OutboundRequestId, PeerId>;
-/// RequestId → bootstrap PeerId для `PrekeyGet` на свой же PeerId:
+/// RequestId → (bootstrap PeerId, published SPK pubkey) для нашего `PrekeyPut`.
+type OutboundPrekeyPuts = HashMap<libp2p::request_response::OutboundRequestId, (PeerId, [u8; 32])>;
+/// RequestId → (bootstrap PeerId, expected SPK pubkey) для `PrekeyGet` на свой же PeerId:
 /// подтверждаем, что нода реально сохранила ключ и отдаёт его.
 type OutboundPrekeySelfChecks =
-    HashMap<libp2p::request_response::OutboundRequestId, PeerId>;
+    HashMap<libp2p::request_response::OutboundRequestId, (PeerId, [u8; 32])>;
 
 /// Put X25519 prekey on connected bootstrap nodes (offline seal without DHT/Hello).
 fn publish_self_prekey_to_bootstraps(
@@ -2329,7 +2328,7 @@ fn publish_self_prekey_to_bootstraps(
             .behaviour_mut()
             .request_response
             .send_request(&peer, wire_out(&peer, packet.clone()));
-        track.insert(rid, peer);
+        track.insert(rid, (peer, published.pk));
     }
 }
 
@@ -2597,6 +2596,7 @@ fn seal_and_publish_offline_batch(
             )
         };
         if let Ok(env) = sealed_one {
+            note_outer_item_id(&env.message_id, &item.message_id);
             sealed.push(env);
         }
     }
@@ -2631,7 +2631,7 @@ fn seal_and_publish_offline_batch(
     if let Some(h) = &handoff {
         let tracked = outbound_mailbox_stores
             .values()
-            .any(|(g, _, _)| Arc::ptr_eq(g, h));
+            .any(|e| Arc::ptr_eq(&e.handoff, h));
         let queued = pending_relay_gates.values().any(|g| Arc::ptr_eq(g, h));
         if !tracked && !queued && !accept_dht_as_full_handoff(&sealed, allow_dht) {
             warn!("VOID: нет bootstrap-ноды для offline (после prekey)");
@@ -2727,10 +2727,77 @@ fn put_mailbox_envelopes(
 /// JSON RR codec по умолчанию режет request на 1 МиБ. Один OfflineMailboxStore
 /// со всеми voice_chunk (~3 МБ WAV → JSON) гарантированно не проходит — шлём
 /// по одному конверту на запрос.
-type MailboxStoreTrack = HashMap<
-    libp2p::request_response::OutboundRequestId,
-    (Arc<ActiveHandoff>, PeerId, String),
->;
+struct MailboxStoreEntry {
+    handoff: Arc<ActiveHandoff>,
+    recipient: PeerId,
+    outer_id: String,
+    dest: PeerId,
+    /// Present when sent as `QueueStore`: if the node rejects (e.g. queue missing after
+    /// node restart/change), immediately fall back to `OfflineMailboxStore` for this envelope.
+    queue_fallback: Option<([u8; 32], OfflineEnvelope)>,
+}
+
+type MailboxStoreTrack = HashMap<libp2p::request_response::OutboundRequestId, MailboxStoreEntry>;
+
+/// Maps v3 envelope `outer_id` → original `OfflineOutboxItem.message_id` so `stored_mail_ids`
+/// deduplicates already-uploaded items instead of re-sealing/re-uploading them every retry.
+fn outer_item_id_map() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn note_outer_item_id(outer_id: &str, item_id: &str) {
+    let mut g = outer_item_id_map();
+    if g.len() >= 4096 {
+        g.clear();
+    }
+    g.insert(outer_id.to_string(), item_id.to_string());
+}
+
+fn resolve_outer_item_id(outer_id: &str) -> String {
+    outer_item_id_map()
+        .get(outer_id)
+        .cloned()
+        .unwrap_or_else(|| outer_id.to_string())
+}
+
+/// Tracks `(bootstrap_peer, queue_id)` pairs where `QueueStore` was rejected by the node
+/// (e.g. node restarted or changed PeerId before recipient re-registered its queue).
+const QUEUE_REJECT_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn queue_store_rejected_map() -> std::sync::MutexGuard<'static, HashMap<(PeerId, [u8; 32]), Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<(PeerId, [u8; 32]), Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns `true` if this is the first rejection in the current cooldown window.
+fn queue_store_mark_rejected(dest: PeerId, queue_id: [u8; 32]) -> bool {
+    let mut g = queue_store_rejected_map();
+    let now = Instant::now();
+    let was_active = g
+        .get(&(dest, queue_id))
+        .is_some_and(|t| now.duration_since(*t) < QUEUE_REJECT_COOLDOWN);
+    g.insert((dest, queue_id), now);
+    !was_active
+}
+
+fn queue_store_is_rejected(dest: PeerId, queue_id: [u8; 32]) -> bool {
+    let g = queue_store_rejected_map();
+    g.get(&(dest, queue_id))
+        .is_some_and(|t| t.elapsed() < QUEUE_REJECT_COOLDOWN)
+}
+
+fn queue_store_clear_for_queue(queue_id: [u8; 32]) {
+    queue_store_rejected_map().retain(|(_, q), _| *q != queue_id);
+}
+
+fn queue_store_clear_for_dest(dest: PeerId) {
+    queue_store_rejected_map().retain(|(d, _), _| *d != dest);
+}
 
 fn peer_mailbox_packet(recipient: &str, env: &OfflineEnvelope) -> V1Packet {
     V1Packet::OfflineMailboxStore {
@@ -2798,7 +2865,16 @@ fn fanout_relay_mail(
                 .send_request(peer, wire_out(peer, packet.clone()));
             if track_handoff {
                 if let Some(h) = handoff {
-                    store_track.insert(rid, (h.clone(), recipient, env.message_id.clone()));
+                    store_track.insert(
+                        rid,
+                        MailboxStoreEntry {
+                            handoff: h.clone(),
+                            recipient,
+                            outer_id: env.message_id.clone(),
+                            dest: *peer,
+                            queue_fallback: None,
+                        },
+                    );
                 }
             }
         }
@@ -2813,6 +2889,8 @@ fn track_mailbox_rr(
     handoff: &Option<Arc<ActiveHandoff>>,
     recipient: PeerId,
     message_id: String,
+    dest: PeerId,
+    queue_fallback: Option<([u8; 32], OfflineEnvelope)>,
 ) {
     if let Some(token) = mailbox_onion_rr_token(&rid) {
         if let Some(h) = handoff {
@@ -2827,7 +2905,16 @@ fn track_mailbox_rr(
         return;
     }
     if let Some(h) = handoff {
-        store_track.insert(rid, (h.clone(), recipient, message_id));
+        store_track.insert(
+            rid,
+            MailboxStoreEntry {
+                handoff: h.clone(),
+                recipient,
+                outer_id: message_id,
+                dest,
+                queue_fallback,
+            },
+        );
     }
 }
 
@@ -2850,32 +2937,38 @@ fn dispatch_mailbox_stores(
     let ready = onion_rt_mailbox_hops(dest, swarm.connected_peers().copied()).is_some();
     let connected = swarm.is_connected(&dest);
     let now = crate::offline_mail::prekey_unix_now();
-    // Бит очереди уже обменян грантом. Копия в слот PeerId даёт пустой Deliver,
-    // и клиент считает сдачу проваленной, хотя очередь письмо приняла.
-    let queue_only = queue_grant_live(grant, now);
+    // Бит очереди уже обменян грантом. Если нода знает очередь — пишем в очередь;
+    // если нода недавно отвергла QueueStore (например после рестарта/смены ноды, пока
+    // получатель офлайн) — идём сразу в OfflineMailboxStore.
+    let active_grant = grant.filter(|g| g.expiry > now && !queue_store_is_rejected(dest, g.queue_id));
+    let queue_only = queue_grant_live(active_grant, now);
     let mut queued = Vec::new();
     for env in envelopes {
         let packet = peer_mailbox_packet(&recip, env);
         if connected {
-            if let Some(extra) = queue_store_packet(env, grant) {
-                let rid = rr_send(swarm, &dest, extra);
-                if queue_only {
-                    track_mailbox_rr(
-                        rid,
-                        store_track,
-                        handoff,
-                        recipient,
-                        env.message_id.clone(),
-                    );
-                    continue;
+            if let Some(g) = active_grant {
+                if let Some(extra) = queue_store_packet(env, Some(g)) {
+                    let rid = rr_send(swarm, &dest, extra);
+                    if queue_only {
+                        track_mailbox_rr(
+                            rid,
+                            store_track,
+                            handoff,
+                            recipient,
+                            env.message_id.clone(),
+                            dest,
+                            Some((g.queue_id, env.clone())),
+                        );
+                        continue;
+                    }
                 }
             }
             let ds = dest.to_string();
             let mid = &env.message_id[..8.min(env.message_id.len())];
             debug!(
                 "[mailbox] 📦 OfflineMailboxStore → {} (получатель {}, msg {})",
-                &ds[..8.min(ds.len())],
-                &recip[..8.min(recip.len())],
+                &ds[..16.min(ds.len())],
+                &recip[..16.min(recip.len())],
                 mid
             );
             let rid = rr_send(swarm, &dest, packet);
@@ -2885,6 +2978,8 @@ fn dispatch_mailbox_stores(
                 handoff,
                 recipient,
                 env.message_id.clone(),
+                dest,
+                None,
             );
             continue;
         }
@@ -2896,6 +2991,8 @@ fn dispatch_mailbox_stores(
                     handoff,
                     recipient,
                     env.message_id.clone(),
+                    dest,
+                    None,
                 );
                 continue;
             }
@@ -3823,7 +3920,7 @@ fn send_create_queue(
     bootstrap_peer_ids: &HashSet<PeerId>,
     local_peer_id: PeerId,
     queue: &crate::queue_mail::OwnedQueue,
-    pending: &mut HashMap<libp2p::request_response::OutboundRequestId, PeerId>,
+    pending: &mut HashMap<libp2p::request_response::OutboundRequestId, (PeerId, bool)>,
     for_peer: PeerId,
 ) -> bool {
     let Some(sig) = crate::queue_mail::sign_create(queue) else {
@@ -3836,15 +3933,50 @@ fn send_create_queue(
         expiry: queue.expiry,
         sig,
     };
-    let Some(dest) = swarm.connected_peers().copied().find(|p| {
-        bootstrap_peer_ids.contains(p) && *p != local_peer_id
-    }) else {
+    let dests: Vec<PeerId> = swarm
+        .connected_peers()
+        .copied()
+        .filter(|p| bootstrap_peer_ids.contains(p) && *p != local_peer_id)
+        .collect();
+    if dests.is_empty() {
         queue_offer_due().lock().expect("queue due").insert(for_peer);
         return false;
-    };
-    let rid = rr_send(swarm, &dest, packet);
-    pending.insert(rid, for_peer);
+    }
+    for dest in dests {
+        let rid = rr_send(swarm, &dest, packet.clone());
+        pending.insert(rid, (for_peer, true));
+    }
     true
+}
+
+/// Idempotently re-register all live contact queues (`owned` + `prev`) on a newly
+/// connected bootstrap node so a node restart / PeerId change / added seed node
+/// never leaves senders hitting rejected `QueueStore`s.
+fn register_queues_on_bootstrap(
+    swarm: &mut libp2p::Swarm<ChatBehaviour>,
+    dest: PeerId,
+    owned: &HashMap<PeerId, crate::queue_mail::OwnedQueue>,
+    prev: &HashMap<PeerId, crate::queue_mail::OwnedQueue>,
+    pending: &mut HashMap<libp2p::request_response::OutboundRequestId, (PeerId, bool)>,
+) {
+    let now = crate::offline_mail::prekey_unix_now();
+    for (for_peer, queue) in owned.iter().chain(prev.iter()) {
+        if now >= queue.expiry {
+            continue;
+        }
+        let Some(sig) = crate::queue_mail::sign_create(queue) else {
+            continue;
+        };
+        let packet = V1Packet::CreateQueue {
+            queue_id: queue.queue_id,
+            owner_pk: queue.owner.public().encode_protobuf(),
+            write_token: queue.write_token,
+            expiry: queue.expiry,
+            sig,
+        };
+        let rid = rr_send(swarm, &dest, packet);
+        pending.insert(rid, (*for_peer, false));
+    }
 }
 
 fn query_contact_queues(
@@ -3853,7 +3985,7 @@ fn query_contact_queues(
     bootstrap_peer_ids: &HashSet<PeerId>,
     owned: &HashMap<PeerId, crate::queue_mail::OwnedQueue>,
     prev: &HashMap<PeerId, crate::queue_mail::OwnedQueue>,
-    pending: &mut HashMap<libp2p::request_response::OutboundRequestId, [u8; 32]>,
+    pending: &mut HashMap<libp2p::request_response::OutboundRequestId, (PeerId, [u8; 32])>,
 ) {
     let now = crate::offline_mail::prekey_unix_now();
     let ids: Vec<[u8; 32]> = owned
@@ -3865,18 +3997,23 @@ fn query_contact_queues(
     if ids.is_empty() {
         return;
     }
-    let Some(dest) = swarm.connected_peers().copied().find(|p| {
-        bootstrap_peer_ids.contains(p) && *p != local_peer_id
-    }) else {
-        return;
-    };
-    for queue_id in ids {
-        let rid = rr_send(
-            swarm,
-            &dest,
-            V1Packet::QueueChallengeRequest { queue_id },
-        );
-        pending.insert(rid, queue_id);
+    let dests: Vec<PeerId> = swarm
+        .connected_peers()
+        .copied()
+        .filter(|p| bootstrap_peer_ids.contains(p) && *p != local_peer_id)
+        .collect();
+    for dest in dests {
+        for &queue_id in &ids {
+            if pending.values().any(|(d, q)| *d == dest && *q == queue_id) {
+                continue;
+            }
+            let rid = rr_send(
+                swarm,
+                &dest,
+                V1Packet::QueueChallengeRequest { queue_id },
+            );
+            pending.insert(rid, (dest, queue_id));
+        }
     }
 }
 
@@ -3927,7 +4064,7 @@ async fn maintain_contact_queues(
     write_grants: &HashMap<PeerId, crate::queue_mail::QueueGrant>,
     queue_ready: &mut HashSet<PeerId>,
     queue_grant_sent: &mut HashSet<PeerId>,
-    pending_queue_creates: &mut HashMap<libp2p::request_response::OutboundRequestId, PeerId>,
+    pending_queue_creates: &mut HashMap<libp2p::request_response::OutboundRequestId, (PeerId, bool)>,
     outbound_msg_requests: &mut HashMap<
         libp2p::request_response::OutboundRequestId,
         (PeerId, String, Vec<u8>),
@@ -3961,7 +4098,7 @@ async fn maintain_contact_queues(
         if !sessions.contains_key(&peer) || !peer_has_queues(peer) {
             continue;
         }
-        if pending_queue_creates.values().any(|p| *p == peer) {
+        if pending_queue_creates.values().any(|(p, is_new)| *p == peer && *is_new) {
             continue;
         }
         let rotate = owned_queues
@@ -4634,7 +4771,8 @@ pub async fn run_chat_network(
         // Проверенные ротируемые prekey контактов. Hello-static сюда не кладём.
         let mut seal_prekeys: HashMap<PeerId, [u8; 32]> = HashMap::new();
         let mut opk_sealed: HashSet<PeerId> = HashSet::new();
-        let mut stored_mail_ids: HashSet<String> = HashSet::new();
+        let mut stored_mail_ids: HashMap<(PeerId, String), HashSet<PeerId>> = HashMap::new();
+        let mut gossip_replied_peers: HashMap<PeerId, Instant> = HashMap::new();
                                 let mut write_grants: HashMap<PeerId, crate::queue_mail::QueueGrant> = HashMap::new();
         let mut outbound_group_mls: HashMap<
             libp2p::request_response::OutboundRequestId,
@@ -4646,11 +4784,11 @@ pub async fn run_chat_network(
         let mut queue_ready: HashSet<PeerId> = HashSet::new();
         let mut pending_queue_creates: HashMap<
             libp2p::request_response::OutboundRequestId,
-            PeerId,
+            (PeerId, bool),
         > = HashMap::new();
         let mut pending_queue_challenges: HashMap<
             libp2p::request_response::OutboundRequestId,
-            [u8; 32],
+            (PeerId, [u8; 32]),
         > = HashMap::new();
         let mut pending_queue_queries: HashMap<
             libp2p::request_response::OutboundRequestId,
@@ -6596,6 +6734,23 @@ pub async fn run_chat_network(
                                         prev_queues.insert(peer, q);
                                     }
                                 }
+                                // Re-register loaded queues on any already-connected bootstraps.
+                                let connected_boots: Vec<PeerId> = swarm
+                                    .connected_peers()
+                                    .copied()
+                                    .filter(|p| {
+                                        bootstrap_peer_ids.contains(p) && *p != local_peer_id
+                                    })
+                                    .collect();
+                                for boot in connected_boots {
+                                    register_queues_on_bootstrap(
+                                        &mut swarm,
+                                        boot,
+                                        &owned_queues,
+                                        &prev_queues,
+                                        &mut pending_queue_creates,
+                                    );
+                                }
                             }
                             UICommand::FetchOfflineMailbox => {
                                 // Только query, без dial: иначе Unlock шлёт это до
@@ -6639,9 +6794,27 @@ pub async fn run_chat_network(
                                         .as_ref()
                                         .map(|g| once_publish_gate(g.clone()))
                                         .unwrap_or_else(|| Arc::new(|_| {}) as PublishDone);
+                                    let connected_boots: Vec<PeerId> = swarm
+                                        .connected_peers()
+                                        .copied()
+                                        .filter(|p| {
+                                            bootstrap_peer_ids.contains(p) && *p != local_peer_id
+                                        })
+                                        .collect();
                                     let batch: Vec<_> = batch
                                         .into_iter()
-                                        .filter(|item| !stored_mail_ids.contains(&item.message_id))
+                                        .filter(|item| {
+                                            let Some(nodes) = stored_mail_ids
+                                                .get(&(recipient, item.message_id.clone()))
+                                            else {
+                                                return true;
+                                            };
+                                            if connected_boots.is_empty() {
+                                                nodes.is_empty()
+                                            } else {
+                                                !connected_boots.iter().all(|b| nodes.contains(b))
+                                            }
+                                        })
                                         .collect();
                                     if batch.is_empty() {
                                         recip_done(true);
@@ -6652,7 +6825,7 @@ pub async fn run_chat_network(
                                         .any(|(r, _, _)| *r == recipient)
                                         || outbound_mailbox_stores
                                             .values()
-                                            .any(|(_, r, _)| *r == recipient);
+                                            .any(|e| e.recipient == recipient);
                                     if busy {
                                         recip_done(false);
                                         continue;
@@ -7187,9 +7360,37 @@ pub async fn run_chat_network(
                                                 .map(|a| a.to_string())
                                                 .filter(|s| !their_set.contains(s.as_str()))
                                                 .collect();
-                                            let our_hints =
-                                                collect_onion_hints(&onion_keys, &onion_key_sigs, &void_bootstraps, &onion_descs);
-                                            if !our_extra.is_empty() || !our_hints.is_empty() {
+                                            let their_hints: HashSet<(&str, &str, u64)> = hints
+                                                .iter()
+                                                .map(|h| {
+                                                    (h.peer_id.as_str(), h.pk_hex.as_str(), h.epoch)
+                                                })
+                                                .collect();
+                                            let our_hints: Vec<OnionHopHint> =
+                                                collect_onion_hints(
+                                                    &onion_keys,
+                                                    &onion_key_sigs,
+                                                    &void_bootstraps,
+                                                    &onion_descs,
+                                                )
+                                                .into_iter()
+                                                .filter(|h| {
+                                                    !their_hints.contains(&(
+                                                        h.peer_id.as_str(),
+                                                        h.pk_hex.as_str(),
+                                                        h.epoch,
+                                                    ))
+                                                })
+                                                .collect();
+                                            let recently_replied = gossip_replied_peers
+                                                .get(&peer)
+                                                .is_some_and(|t| {
+                                                    t.elapsed() < Duration::from_secs(30)
+                                                });
+                                            if !recently_replied
+                                                && (!our_extra.is_empty() || !our_hints.is_empty())
+                                            {
+                                                gossip_replied_peers.insert(peer, Instant::now());
                                                 let _ = rr_send(
                                                     &mut swarm,
                                                     &peer,
@@ -7906,6 +8107,7 @@ pub async fn run_chat_network(
                                                                     write_token,
                                                                     expiry,
                                                                 } => {
+                                                                    queue_store_clear_for_queue(queue_id);
                                                                     write_grants.insert(
                                                                         peer,
                                                                         crate::queue_mail::QueueGrant {
@@ -8321,9 +8523,11 @@ pub async fn run_chat_network(
                                     // PrekeyPut → ответ. Раньше он игнорировался: если нода
                                     // отклоняла ключ (подпись/срок/запись на диск), клиент
                                     // считал публикацию успешной и молча ждал вечно.
-                                    if let Some(boot) = outbound_prekey_puts.remove(&request_id) {
+                                    if let Some((boot, expected_pk)) =
+                                        outbound_prekey_puts.remove(&request_id)
+                                    {
                                         let short_boot = boot.to_string();
-                                        let short_boot = &short_boot[..8.min(short_boot.len())];
+                                        let short_boot = &short_boot[..16.min(short_boot.len())];
                                         if matches!(response, V1Packet::Ack) {
                                             // Само-проверка: PrekeyGet на свой PeerId.
                                             let rid = rr_send(
@@ -8333,7 +8537,8 @@ pub async fn run_chat_network(
                                                     peer_id: local_peer_id.to_string(),
                                                 },
                                             );
-                                            outbound_prekey_self_checks.insert(rid, boot);
+                                            outbound_prekey_self_checks
+                                                .insert(rid, (boot, expected_pk));
                                         } else {
                                             warn!(
                                                 "VOID: нода {} отклонила PrekeyPut (не Ack)",
@@ -8351,31 +8556,62 @@ pub async fn run_chat_network(
                                         pending_mailbox_challenges.remove(&request_id);
                                     let hop_only = onion_take_outbound(&request_id);
                                     if !matches!(response, V1Packet::Ack) {
-                                        if let Some(for_peer) =
+                                        if let Some((for_peer, is_new)) =
                                             pending_queue_creates.remove(&request_id)
                                         {
-                                            if !queue_ready.contains(&for_peer) {
-                                                owned_queues.remove(&for_peer);
+                                            if is_new {
+                                                if !queue_ready.contains(&for_peer) {
+                                                    owned_queues.remove(&for_peer);
+                                                }
+                                                queue_offer_due()
+                                                    .lock()
+                                                    .expect("queue due")
+                                                    .insert(for_peer);
                                             }
-                                            queue_offer_due()
-                                                .lock()
-                                                .expect("queue due")
-                                                .insert(for_peer);
                                         }
-                                        // Нода отказала (квота / частота): не Ack — не сдано.
-                                        if let Some((handoff, _recip, message_id)) =
+                                        // Нода отказала в QueueStore (например, очередь ещё не
+                                        // зарегистрирована на этой ноде после рестарта/смены PeerId):
+                                        // сразу откатываемся на OfflineMailboxStore (слот PeerId).
+                                        if let Some(entry) =
                                             outbound_mailbox_stores.remove(&request_id)
                                         {
-                                            warn!(
-                                                "VOID: нода отказала в хранении офлайн-конверта {} — повторим позже",
-                                                &message_id[..8.min(message_id.len())]
-                                            );
-                                            handoff.note_fail();
+                                            if let Some((qid, env)) = entry.queue_fallback {
+                                                if queue_store_mark_rejected(entry.dest, qid) {
+                                                    let ds = entry.dest.to_string();
+                                                    let rs = entry.recipient.to_string();
+                                                    warn!(
+                                                        "VOID: нода {} отклонила QueueStore для {} — откат на OfflineMailboxStore",
+                                                        &ds[..16.min(ds.len())],
+                                                        &rs[..16.min(rs.len())]
+                                                    );
+                                                }
+                                                let recip_str = entry.recipient.to_string();
+                                                let fallback_pkt =
+                                                    peer_mailbox_packet(&recip_str, &env);
+                                                let new_rid =
+                                                    rr_send(&mut swarm, &entry.dest, fallback_pkt);
+                                                outbound_mailbox_stores.insert(
+                                                    new_rid,
+                                                    MailboxStoreEntry {
+                                                        handoff: entry.handoff,
+                                                        recipient: entry.recipient,
+                                                        outer_id: entry.outer_id,
+                                                        dest: entry.dest,
+                                                        queue_fallback: None,
+                                                    },
+                                                );
+                                            } else {
+                                                warn!(
+                                                    "VOID: нода отказала в хранении офлайн-конверта {} — повторим позже",
+                                                    &entry.outer_id[..8.min(entry.outer_id.len())]
+                                                );
+                                                entry.handoff.note_fail();
+                                            }
                                         }
                                     }
                                     match response {
                                         V1Packet::QueueChallenge { nonce, ts } => {
-                                            if let Some(queue_id) =
+                                            if let Some((_dest, queue_id)) =
                                                 pending_queue_challenges.remove(&request_id)
                                             {
                                                 let signed = owned_queues
@@ -8451,26 +8687,68 @@ pub async fn run_chat_network(
                                                     .await;
                                             }
                                             let _ = pending_queue_queries.remove(&request_id);
-                                            if let Some(for_peer) =
+                                            if let Some((dest, queue_id)) =
+                                                pending_queue_challenges.remove(&request_id)
+                                            {
+                                                // Нода вернула Ack на QueueChallengeRequest — очередь
+                                                // на этой ноде отсутствует. Пересоздаём идемпотентно.
+                                                let now_u = crate::offline_mail::prekey_unix_now();
+                                                if let Some((for_peer, queue)) = owned_queues
+                                                    .iter()
+                                                    .chain(prev_queues.iter())
+                                                    .find(|(_, q)| {
+                                                        q.queue_id == queue_id && now_u < q.expiry
+                                                    })
+                                                {
+                                                    if !pending_queue_creates
+                                                        .values()
+                                                        .any(|(p, _)| *p == *for_peer)
+                                                    {
+                                                        if let Some(sig) =
+                                                            crate::queue_mail::sign_create(queue)
+                                                        {
+                                                            let rid = rr_send(
+                                                                &mut swarm,
+                                                                &dest,
+                                                                V1Packet::CreateQueue {
+                                                                    queue_id: queue.queue_id,
+                                                                    owner_pk: queue
+                                                                        .owner
+                                                                        .public()
+                                                                        .encode_protobuf(),
+                                                                    write_token: queue.write_token,
+                                                                    expiry: queue.expiry,
+                                                                    sig,
+                                                                },
+                                                            );
+                                                            pending_queue_creates
+                                                                .insert(rid, (*for_peer, false));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some((for_peer, is_new)) =
                                                 pending_queue_creates.remove(&request_id)
                                             {
-                                                queue_ready.insert(for_peer);
-                                                let record =
-                                                    crate::queue_mail::ContactQueueRecord::assemble(
-                                                        owned_queues.get(&for_peer),
-                                                        prev_queues.get(&for_peer),
-                                                        write_grants.get(&for_peer),
-                                                    );
-                                                let _ = event_tx
-                                                    .send(NetworkEvent::ContactQueueUpdated {
-                                                        peer: for_peer,
-                                                        record,
-                                                    })
-                                                    .await;
-                                                queue_offer_due()
-                                                    .lock()
-                                                    .expect("queue due")
-                                                    .insert(for_peer);
+                                                if is_new || !queue_ready.contains(&for_peer) {
+                                                    queue_ready.insert(for_peer);
+                                                    let record =
+                                                        crate::queue_mail::ContactQueueRecord::assemble(
+                                                            owned_queues.get(&for_peer),
+                                                            prev_queues.get(&for_peer),
+                                                            write_grants.get(&for_peer),
+                                                        );
+                                                    let _ = event_tx
+                                                        .send(NetworkEvent::ContactQueueUpdated {
+                                                            peer: for_peer,
+                                                            record,
+                                                        })
+                                                        .await;
+                                                    queue_offer_due()
+                                                        .lock()
+                                                        .expect("queue due")
+                                                        .insert(for_peer);
+                                                }
                                             }
                                             if hop_only {
                                                 // Entry-hop принял ячейку. Это не Боб:
@@ -8510,16 +8788,20 @@ pub async fn run_chat_network(
                                                         now
                                                     );
                                                 }
-                                            } else if let Some((handoff, _recip, message_id)) =
+                                            } else if let Some(entry) =
                                                 outbound_mailbox_stores.remove(&request_id)
                                             {
                                                 debug!(
                                                     "[{}] ✅ RR: OfflineMailboxStore Ack {}",
                                                     now,
-                                                    &message_id[..8.min(message_id.len())]
+                                                    &entry.outer_id[..8.min(entry.outer_id.len())]
                                                 );
-                                                stored_mail_ids.insert(message_id.clone());
-                                                handoff.note_store_ack(&message_id);
+                                                let item_id = resolve_outer_item_id(&entry.outer_id);
+                                                stored_mail_ids
+                                                    .entry((entry.recipient, item_id))
+                                                    .or_default()
+                                                    .insert(entry.dest);
+                                                entry.handoff.note_store_ack(&entry.outer_id);
                                                 // Ящик принял конверт — это НЕ доставка
                                                 // собеседнику. ✓ только с live Encrypted Ack,
                                                 // иначе pending_sends снимается, а пир online
@@ -8617,8 +8899,23 @@ pub async fn run_chat_network(
                                                     "[{}] prekey miss on bootstrap for {}",
                                                     now,
                                                     &recipient.to_string()
-                                                        [..8.min(recipient.to_string().len())]
+                                                        [..16.min(recipient.to_string().len())]
                                                 );
+                                            } else if let Some((boot, _expected_pk)) =
+                                                outbound_prekey_self_checks.remove(&request_id)
+                                            {
+                                                let boot_s = boot.to_string();
+                                                let boot_s = &boot_s[..16.min(boot_s.len())];
+                                                warn!(
+                                                    "VOID: self prekey check MISS on {} (node returned Ack)",
+                                                    boot_s
+                                                );
+                                                let _ = event_tx
+                                                    .send(NetworkEvent::Status(format!(
+                                                        "❌ Нода {} не отдаёт ваш prekey — офлайн-письма не уйдут",
+                                                        boot_s
+                                                    )))
+                                                    .await;
                                             }
                                         }
                                         V1Packet::PrekeyOffer {
@@ -8630,18 +8927,18 @@ pub async fn run_chat_network(
                                             kem_ek,
                                         } => {
                                             // Само-проверка опубликованного prekey: нода
-                                            // должна отдать наш же ключ из своей записи.
-                                            if let Some(boot) =
+                                            // должна отдать наш опубликованный SPK (не static X25519).
+                                            if let Some((boot, expected_pk)) =
                                                 outbound_prekey_self_checks.remove(&request_id)
                                             {
                                                 let boot_s = boot.to_string();
                                                 let boot_s =
-                                                    &boot_s[..8.min(boot_s.len())];
+                                                    &boot_s[..16.min(boot_s.len())];
                                                 let mine = peer_id
                                                     .parse::<PeerId>()
                                                     .ok()
                                                     == Some(local_peer_id)
-                                                    && public_key == my_public_key_bytes;
+                                                    && public_key == expected_pk;
                                                 if mine {
                                                     if prekey_self_check_reported != Some(true) {
                                                         prekey_self_check_reported = Some(true);
@@ -8665,7 +8962,7 @@ pub async fn run_chat_network(
                                                         "VOID: self prekey check FAILED on {} (peer_id={}, pk_match={})",
                                                         boot_s,
                                                         peer_id,
-                                                        public_key == my_public_key_bytes
+                                                        public_key == expected_pk
                                                     );
                                                     let _ = event_tx
                                                         .send(NetworkEvent::Status(format!(
@@ -9224,6 +9521,7 @@ pub async fn run_chat_network(
                                                                 write_token,
                                                                 expiry,
                                                             } => {
+                                                                queue_store_clear_for_queue(queue_id);
                                                                 write_grants.insert(
                                                                     peer,
                                                                     crate::queue_mail::QueueGrant {
@@ -9386,7 +9684,13 @@ pub async fn run_chat_network(
                             let mail_store = outbound_mailbox_stores.remove(&request_id).or_else(|| {
                                 match onion_hit {
                                     Some(MailboxOnionWait::Store { handoff, message_id }) => {
-                                        Some((handoff, local_peer_id, message_id))
+                                        Some(MailboxStoreEntry {
+                                            handoff,
+                                            recipient: local_peer_id,
+                                            outer_id: message_id,
+                                            dest: peer,
+                                            queue_fallback: None,
+                                        })
                                     }
                                     Some(_) => {
                                         onion_control = true;
@@ -9396,11 +9700,24 @@ pub async fn run_chat_network(
                                 }
                             });
                             let _ = outbound_prekey_gets.remove(&request_id);
+                            let _ = pending_queue_challenges.remove(&request_id);
+                            let _ = pending_queue_queries.remove(&request_id);
+                            if let Some((for_peer, is_new)) =
+                                pending_queue_creates.remove(&request_id)
+                            {
+                                if is_new && !queue_ready.contains(&for_peer) {
+                                    owned_queues.remove(&for_peer);
+                                    queue_offer_due()
+                                        .lock()
+                                        .expect("queue due")
+                                        .insert(for_peer);
+                                }
+                            }
                             // PrekeyPut не дошёл / нода не ответила: без этого
                             // публикация ключа считалась успешной при любом исходе.
-                            if let Some(boot) = outbound_prekey_puts.remove(&request_id) {
+                            if let Some((boot, _)) = outbound_prekey_puts.remove(&request_id) {
                                 let boot_s = boot.to_string();
-                                let boot_s = &boot_s[..8.min(boot_s.len())];
+                                let boot_s = &boot_s[..16.min(boot_s.len())];
                                 warn!(
                                     "VOID: PrekeyPut не доставлен на ноду {}: {:?}",
                                     boot_s, error
@@ -9412,9 +9729,9 @@ pub async fn run_chat_network(
                                     )))
                                     .await;
                             }
-                            if let Some(boot) = outbound_prekey_self_checks.remove(&request_id) {
+                            if let Some((boot, _)) = outbound_prekey_self_checks.remove(&request_id) {
                                 let boot_s = boot.to_string();
-                                let boot_s = &boot_s[..8.min(boot_s.len())];
+                                let boot_s = &boot_s[..16.min(boot_s.len())];
                                 warn!(
                                     "VOID: само-проверка prekey не удалась на ноде {}: {:?}",
                                     boot_s, error
@@ -9551,7 +9868,8 @@ pub async fn run_chat_network(
                                 debug!("⚠️ [RR] OutFailure пиру {}: {:?}", peer, error);
                             }
                             // OfflineMailboxStore fail: settle handoff, don't strip contacts / disconnect bootstrap as "zombie".
-                            if let Some((handoff, _recip, _mid)) = mail_store {
+                            if let Some(entry) = mail_store {
+                                let handoff = entry.handoff;
                                 match &error {
                                     libp2p::request_response::OutboundFailure::UnsupportedProtocols => {
                                         handoff.note_fail();
@@ -9566,7 +9884,7 @@ pub async fn run_chat_network(
                                     _ => {
                                         let still = outbound_mailbox_stores
                                             .values()
-                                            .any(|(g, _, _)| Arc::ptr_eq(g, &handoff))
+                                            .any(|e| Arc::ptr_eq(&e.handoff, &handoff))
                                             || pending_relay_gates
                                                 .values()
                                                 .any(|g| Arc::ptr_eq(g, &handoff))
@@ -9741,6 +10059,7 @@ pub async fn run_chat_network(
                                     bootstrap_ep_mark_live(address, true);
                                     if peer_id != local_peer_id {
                                         bootstrap_peer_ids.insert(peer_id);
+                                        queue_store_clear_for_dest(peer_id);
                                         fetch_mailbox_after = Some(Instant::now());
                                         republish_local_prekeys(
                                             &mut swarm,
@@ -9748,6 +10067,13 @@ pub async fn run_chat_network(
                                             local_peer_id,
                                             &bootstrap_peer_ids,
                                             &mut outbound_prekey_puts,
+                                        );
+                                        register_queues_on_bootstrap(
+                                            &mut swarm,
+                                            peer_id,
+                                            &owned_queues,
+                                            &prev_queues,
+                                            &mut pending_queue_creates,
                                         );
                                         let mut rewritten = Vec::new();
                                         let next = if is_void_bootstrap_host(address) {
@@ -11479,6 +11805,28 @@ mod mailbox_onion_path_tests {
         assert_ne!(hops[0].0, mailbox);
         assert_eq!(hops.last().map(|(peer, _)| *peer), Some(mailbox));
         assert!(onion_rt_mailbox_hops(mailbox, std::iter::once(mailbox)).is_none());
+    }
+
+    #[test]
+    fn outer_id_maps_back_to_original_outbox_item_id() {
+        note_outer_item_id("deadbeef12345678", "fchunk:abcd:0");
+        assert_eq!(resolve_outer_item_id("deadbeef12345678"), "fchunk:abcd:0");
+        assert_eq!(resolve_outer_item_id("unknown-id"), "unknown-id");
+    }
+
+    #[test]
+    fn queue_store_reject_cooldown_and_clear() {
+        let dest = Keypair::generate_ed25519().public().to_peer_id();
+        let qid = [0x42u8; 32];
+        assert!(!queue_store_is_rejected(dest, qid));
+        assert!(queue_store_mark_rejected(dest, qid));
+        assert!(!queue_store_mark_rejected(dest, qid));
+        assert!(queue_store_is_rejected(dest, qid));
+        queue_store_clear_for_queue(qid);
+        assert!(!queue_store_is_rejected(dest, qid));
+        assert!(queue_store_mark_rejected(dest, qid));
+        queue_store_clear_for_dest(dest);
+        assert!(!queue_store_is_rejected(dest, qid));
     }
 }
 

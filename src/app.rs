@@ -1412,44 +1412,85 @@ impl App {
         true
     }
 
+    fn reload_local_prekeys(&mut self) -> bool {
+        let Some(ref kp) = self.identity_key else {
+            return false;
+        };
+        let Some(pre) = crate::offline_mail::load_local_prekeys(
+            kp,
+            &crate::paths::data_file(crate::offline_mail::PREKEY_FILE),
+        ) else {
+            return false;
+        };
+        self.offline_prekey_secrets = pre.secrets;
+        self.offline_kem_dks = pre.kem_dks;
+        self.offline_opks = pre.opk_secrets;
+        self.spent_opk = pre.spent_opk;
+        true
+    }
+
     pub(crate) fn ingest_offline_mailbox(&mut self, envelopes: Vec<OfflineEnvelope>) {
         if envelopes.is_empty() {
             return;
         }
         let mut any = false;
         let mut decrypt_failed = 0u32;
-        let own_secrets: Vec<crypto::StaticSecret> = self
-            .offline_identity
-            .iter()
-            .chain([&self._local_static])
-            .chain(self.offline_prekey_secrets.iter())
-            .cloned()
-            .collect();
-        let secrets: Vec<&crypto::StaticSecret> = own_secrets.iter().collect();
-        let spk_owned = self.offline_prekey_secrets.clone();
-        let spk_secrets: Vec<&crypto::StaticSecret> = spk_owned.iter().collect();
+        let mut reloaded_prekeys = false;
         for env in envelopes {
             if self.offline_mail_processed.contains(&env.message_id) {
                 continue;
+            }
+            let mut open_attempt = {
+                let spk_secrets: Vec<&crypto::StaticSecret> =
+                    self.offline_prekey_secrets.iter().collect();
+                let secrets: Vec<&crypto::StaticSecret> = self
+                    .offline_identity
+                    .iter()
+                    .chain([&self._local_static])
+                    .chain(spk_secrets.iter().copied())
+                    .collect();
+                let kem_dks: Vec<&[u8]> =
+                    self.offline_kem_dks.iter().map(|d| d.as_slice()).collect();
+                crate::offline_mail::open_with_opks(
+                    &secrets,
+                    &spk_secrets,
+                    &self.offline_opks,
+                    &self.spent_opk,
+                    &self.local_peer_id,
+                    &env,
+                    &kem_dks,
+                )
+            };
+            if open_attempt.is_err() && !reloaded_prekeys {
+                reloaded_prekeys = true;
+                if self.reload_local_prekeys() {
+                    let spk_secrets: Vec<&crypto::StaticSecret> =
+                        self.offline_prekey_secrets.iter().collect();
+                    let secrets: Vec<&crypto::StaticSecret> = self
+                        .offline_identity
+                        .iter()
+                        .chain([&self._local_static])
+                        .chain(spk_secrets.iter().copied())
+                        .collect();
+                    let kem_dks: Vec<&[u8]> =
+                        self.offline_kem_dks.iter().map(|d| d.as_slice()).collect();
+                    open_attempt = crate::offline_mail::open_with_opks(
+                        &secrets,
+                        &spk_secrets,
+                        &self.offline_opks,
+                        &self.spent_opk,
+                        &self.local_peer_id,
+                        &env,
+                        &kem_dks,
+                    );
+                }
             }
             let crate::offline_mail::OpenedEnvelope {
                 sender: from,
                 message_id: mid,
                 kind,
                 body: plaintext,
-            } = match crate::offline_mail::open_with_opks(
-                &secrets,
-                &spk_secrets,
-                &self.offline_opks,
-                &self.spent_opk,
-                &self.local_peer_id,
-                &env,
-                &self
-                    .offline_kem_dks
-                    .iter()
-                    .map(|d| d.as_slice())
-                    .collect::<Vec<_>>(),
-            ) {
+            } = match open_attempt {
                 Ok(out) => {
                     if let Some(id) = out.spent_opk {
                         self.offline_opks.retain(|o| o.id != id);
