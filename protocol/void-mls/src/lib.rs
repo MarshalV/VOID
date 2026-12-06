@@ -58,8 +58,15 @@ pub struct Sealed {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Incoming {
-    Commit { epoch: u64 },
-    Application { epoch: u64, plaintext: Vec<u8> },
+    Commit {
+        epoch: u64,
+        sender_peer_id: String,
+    },
+    Application {
+        epoch: u64,
+        sender_peer_id: String,
+        plaintext: Vec<u8>,
+    },
 }
 
 pub struct Device {
@@ -135,6 +142,31 @@ impl Device {
 
     pub fn add_member(&mut self, group_id_hex: &str, key_package: &[u8]) -> Result<AddOutcome> {
         let kp = decode_key_package(&self.provider, key_package)?;
+        self.add_validated_key_package(group_id_hex, kp)
+    }
+
+    /// Добавляет участника, проверяя, что BasicCredential в KeyPackage совпадает с `expected_peer_id`.
+    pub fn add_member_for(
+        &mut self,
+        group_id_hex: &str,
+        expected_peer_id: &str,
+        key_package: &[u8],
+    ) -> Result<AddOutcome> {
+        let kp = decode_key_package(&self.provider, key_package)?;
+        let kp_peer = credential_peer_id(kp.leaf_node().credential())?;
+        if kp_peer != expected_peer_id {
+            return Err(anyhow!(
+                "mls: credential в key package ({kp_peer}) не совпадает с отправителем ({expected_peer_id})"
+            ));
+        }
+        self.add_validated_key_package(group_id_hex, kp)
+    }
+
+    fn add_validated_key_package(
+        &mut self,
+        group_id_hex: &str,
+        kp: KeyPackage,
+    ) -> Result<AddOutcome> {
         let mut group = self.take_group(group_id_hex)?;
         let (commit, welcome, _info) = group
             .add_members(&self.provider, &self.signer, &[kp])
@@ -218,9 +250,17 @@ impl Device {
                 return Err(anyhow!("mls process: {e:?}"));
             }
         };
+        let sender_peer_id = match credential_peer_id(processed.credential()) {
+            Ok(id) => id,
+            Err(e) => {
+                self.remember(group_id_hex, group);
+                return Err(e);
+            }
+        };
         let incoming = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => Incoming::Application {
                 epoch: epoch_of(&group),
+                sender_peer_id,
                 plaintext: app.into_bytes(),
             },
             ProcessedMessageContent::StagedCommitMessage(staged) => {
@@ -230,6 +270,7 @@ impl Device {
                 }
                 Incoming::Commit {
                     epoch: epoch_of(&group),
+                    sender_peer_id,
                 }
             }
             _ => {
@@ -366,6 +407,17 @@ fn decode_key_package(provider: &OpenMlsRustCrypto, bytes: &[u8]) -> Result<KeyP
         .map_err(|e| anyhow!("mls key package validate: {e:?}"))
 }
 
+fn credential_peer_id(cred: &Credential) -> Result<String> {
+    let basic = BasicCredential::try_from(cred.clone())
+        .map_err(|_| anyhow!("mls: credential не Basic"))?;
+    let id = std::str::from_utf8(basic.identity())
+        .map_err(|_| anyhow!("mls: невалидный utf-8 в credential"))?;
+    if id.is_empty() || id.len() > 256 {
+        return Err(anyhow!("mls: недопустимая длина peer id в credential"));
+    }
+    Ok(id.to_string())
+}
+
 fn leaf_of(group: &MlsGroup, peer_id: &str) -> Option<LeafNodeIndex> {
     group.members().find_map(|member| {
         let cred = member.credential.serialized_content();
@@ -408,14 +460,24 @@ mod tests {
 
         let sealed = alice.seal(&gid(), &plain("hello bob")).unwrap();
         match bob.process(&gid(), &sealed.body).unwrap() {
-            Incoming::Application { plaintext, .. } => assert_eq!(plaintext, plain("hello bob")),
+            Incoming::Application {
+                sender_peer_id,
+                plaintext,
+                ..
+            } => {
+                assert_eq!(sender_peer_id, "alice");
+                assert_eq!(plaintext, plain("hello bob"));
+            }
             other => panic!("expected application, {other:?}"),
         }
 
         let carol_kp = carol.key_package().unwrap();
-        let added_c = alice.add_member(&gid(), &carol_kp).unwrap();
+        let added_c = alice.add_member_for(&gid(), "carol", &carol_kp).unwrap();
         let commit = bob.process(&gid(), &added_c.commit).unwrap();
-        assert!(matches!(commit, Incoming::Commit { .. }));
+        assert!(matches!(
+            commit,
+            Incoming::Commit { ref sender_peer_id, .. } if sender_peer_id == "alice"
+        ));
         assert!(bob.process(&gid(), &added_c.commit).is_err());
         let (carol_id, carol_epoch) = carol.join(&added_c.welcome).unwrap();
         assert_eq!(carol_id, gid());
@@ -423,27 +485,58 @@ mod tests {
 
         let sealed = alice.seal(&gid(), &plain("all three")).unwrap();
         match bob.process(&gid(), &sealed.body).unwrap() {
-            Incoming::Application { plaintext, .. } => assert_eq!(plaintext, plain("all three")),
+            Incoming::Application {
+                sender_peer_id,
+                plaintext,
+                ..
+            } => {
+                assert_eq!(sender_peer_id, "alice");
+                assert_eq!(plaintext, plain("all three"));
+            }
             other => panic!("bob {other:?}"),
         }
         match carol.process(&gid(), &sealed.body).unwrap() {
-            Incoming::Application { plaintext, .. } => assert_eq!(plaintext, plain("all three")),
+            Incoming::Application {
+                sender_peer_id,
+                plaintext,
+                ..
+            } => {
+                assert_eq!(sender_peer_id, "alice");
+                assert_eq!(plaintext, plain("all three"));
+            }
             other => panic!("carol {other:?}"),
         }
 
         let removed = alice.remove_member(&gid(), "carol").unwrap();
         assert!(matches!(
             bob.process(&gid(), &removed.commit).unwrap(),
-            Incoming::Commit { .. }
+            Incoming::Commit { ref sender_peer_id, .. } if sender_peer_id == "alice"
         ));
         assert!(bob.process(&gid(), &removed.commit).is_err());
 
         let sealed = alice.seal(&gid(), &plain("after leave")).unwrap();
         match bob.process(&gid(), &sealed.body).unwrap() {
-            Incoming::Application { plaintext, .. } => assert_eq!(plaintext, plain("after leave")),
+            Incoming::Application {
+                sender_peer_id,
+                plaintext,
+                ..
+            } => {
+                assert_eq!(sender_peer_id, "alice");
+                assert_eq!(plaintext, plain("after leave"));
+            }
             other => panic!("bob after {other:?}"),
         }
         assert!(carol.process(&gid(), &sealed.body).is_err());
+    }
+
+    #[test]
+    fn add_member_for_rejects_mismatched_credential() {
+        let mut alice = Device::create("alice").unwrap();
+        let eve_impersonating_bob = Device::create("bob").unwrap();
+        alice.create_group(&gid()).unwrap();
+        let forged_kp = eve_impersonating_bob.key_package().unwrap();
+        assert!(alice.add_member_for(&gid(), "eve", &forged_kp).is_err());
+        assert!(alice.add_member_for(&gid(), "bob", &forged_kp).is_ok());
     }
 
     #[test]

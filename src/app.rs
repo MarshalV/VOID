@@ -3579,9 +3579,16 @@ impl App {
 
     pub(crate) fn ingest_group_mls(&mut self, group_id: String, body: Vec<u8>) {
         match self.group_mls.take(&group_id, &body) {
-            Ok(crate::group_mls::MlsIn::Application { plaintext }) => {
+            Ok(crate::group_mls::MlsIn::Application {
+                sender_peer_id,
+                plaintext,
+            }) => {
                 if let Ok(msg) = serde_json::from_slice::<ChatMessage>(&plaintext) {
-                    self.ingest_chat_message(msg);
+                    if msg.sender_id == sender_peer_id
+                        && msg.group_id.as_deref() == Some(group_id.as_str())
+                    {
+                        self.ingest_chat_message(msg);
+                    }
                 }
             }
             Ok(_) => self.persist_vault(),
@@ -3604,7 +3611,7 @@ impl App {
         if !admit {
             return;
         }
-        let Ok(added) = self.group_mls.admit(&group_id, &body) else {
+        let Ok(added) = self.group_mls.admit(&group_id, &from.to_string(), &body) else {
             return;
         };
         let _ = self.command_tx.try_send(UICommand::SendGroupMls {

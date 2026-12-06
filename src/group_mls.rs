@@ -17,8 +17,13 @@ pub enum MlsIn {
     Commit {
         #[allow(dead_code)]
         epoch: u64,
+        #[allow(dead_code)]
+        sender_peer_id: String,
     },
-    Application { plaintext: Vec<u8> },
+    Application {
+        sender_peer_id: String,
+        plaintext: Vec<u8>,
+    },
 }
 
 impl GroupMls {
@@ -59,9 +64,14 @@ impl GroupMls {
         device.key_package()
     }
 
-    pub fn admit(&mut self, group_id: &str, key_package: &[u8]) -> Result<AddOutcome> {
+    pub fn admit(
+        &mut self,
+        group_id: &str,
+        expected_peer_id: &str,
+        key_package: &[u8],
+    ) -> Result<AddOutcome> {
         let device = self.device.as_mut().ok_or_else(|| anyhow!("mls: устройство не открыто"))?;
-        device.add_member(group_id, key_package)
+        device.add_member_for(group_id, expected_peer_id, key_package)
     }
 
     pub fn evict(&mut self, group_id: &str, peer_id: &str) -> Result<CommitOutcome> {
@@ -84,8 +94,21 @@ impl GroupMls {
             return Ok(MlsIn::Joined { epoch });
         }
         match device.process(group_id, body)? {
-            Incoming::Commit { epoch } => Ok(MlsIn::Commit { epoch }),
-            Incoming::Application { plaintext, .. } => Ok(MlsIn::Application { plaintext }),
+            Incoming::Commit {
+                epoch,
+                sender_peer_id,
+            } => Ok(MlsIn::Commit {
+                epoch,
+                sender_peer_id,
+            }),
+            Incoming::Application {
+                sender_peer_id,
+                plaintext,
+                ..
+            } => Ok(MlsIn::Application {
+                sender_peer_id,
+                plaintext,
+            }),
         }
     }
 

@@ -3646,7 +3646,9 @@ impl VoidRuntime {
                                     && gr.members.iter().any(|m| m.peer_id == from.to_string())
                             });
                             if admit {
-                                if let Ok(added) = g.group_mls.admit(&group_id, &body) {
+                                if let Ok(added) =
+                                    g.group_mls.admit(&group_id, &from.to_string(), &body)
+                                {
                                     if let Some(tx) = &g.command_tx {
                                         let _ = tx.try_send(UICommand::SendGroupMls {
                                             group_id: group_id.clone(),
@@ -3686,13 +3688,18 @@ impl VoidRuntime {
                                 .map(|p| p.to_string())
                                 .unwrap_or_default();
                             match g.group_mls.take(&group_id, &body) {
-                                Ok(crate::group_mls::MlsIn::Application { plaintext }) => {
+                                Ok(crate::group_mls::MlsIn::Application {
+                                    sender_peer_id,
+                                    plaintext,
+                                }) => {
                                     if let Ok(msg) = serde_json::from_slice::<ChatMessage>(&plaintext)
                                     {
-                                        if group::validate_group_id(&group_id)
+                                        if msg.sender_id == sender_peer_id
+                                            && msg.group_id.as_deref() == Some(group_id.as_str())
+                                            && group::validate_group_id(&group_id)
                                             && !g.left_groups.contains(&group_id)
                                             && g.groups.get(&group_id).is_some_and(|gr| {
-                                                group::member_may_post(gr, &local, &msg.sender_id)
+                                                group::member_may_post(gr, &local, &sender_peer_id)
                                             })
                                             && !g.messages.is_deleted(&msg.id)
                                         {

@@ -7748,6 +7748,17 @@ pub async fn run_chat_network(
                                                         onion_reply,
                                                         V1Packet::Ack,
                                                     );
+                                                    if !bootstrap_peer_ids.contains(&peer)
+                                                        && swarm.is_connected(&peer)
+                                                    {
+                                                        send_dial_back_hint(
+                                                            &mut swarm,
+                                                            peer,
+                                                            local_peer_id,
+                                                            &void_bootstraps,
+                                                            &local_listen_addrs,
+                                                        );
+                                                    }
                                                     flush_pending_encrypted_messages(
                                                         &mut swarm,
                                                         &mut sessions,
@@ -9359,6 +9370,17 @@ pub async fn run_chat_network(
                                                         &peer.to_string()[..8],
                                                         if is_initiator { " [initiator по ID]" } else { "" }
                                                     );
+                                                    if !bootstrap_peer_ids.contains(&peer)
+                                                        && swarm.is_connected(&peer)
+                                                    {
+                                                        send_dial_back_hint(
+                                                            &mut swarm,
+                                                            peer,
+                                                            local_peer_id,
+                                                            &void_bootstraps,
+                                                            &local_listen_addrs,
+                                                        );
+                                                    }
                                                     flush_pending_encrypted_messages(
                                                         &mut swarm,
                                                         &mut sessions,
@@ -10243,15 +10265,18 @@ pub async fn run_chat_network(
                                              },
                                          );
                                      }
-                                     // Просим собеседника набрать НАС через circuit —
-                                     // иначе при асимметрии NAT он так и останется «не в сети».
-                                     send_dial_back_hint(
-                                         &mut swarm,
-                                         peer_id,
-                                         local_peer_id,
-                                         &void_bootstraps,
-                                         &local_listen_addrs,
-                                     );
+                                     // Просим собеседника набрать НАС через circuit, но только
+                                     // если E2EE-сессия уже открыта (при новом соединении DialBack
+                                     // уйдёт сразу после успешного Hello, иначе приёмник его отбросит).
+                                     if sessions.contains_key(&peer_id) {
+                                         send_dial_back_hint(
+                                             &mut swarm,
+                                             peer_id,
+                                             local_peer_id,
+                                             &void_bootstraps,
+                                             &local_listen_addrs,
+                                         );
+                                     }
                                  }
                                  // Передаём рабочий multiaddr в UI: для Dialer — кого набирали,
                                  // для Listener — кто пришёл (send_back_addr + /p2p/peer_id).
