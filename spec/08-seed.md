@@ -50,13 +50,13 @@ S → C   frame( AEAD(k2, n=1, confirm || response) )
 
 | Поле | Вид |
 |------|-----|
-| `static_ed_pub` | 32 байта Ed25519 |
-| `peer_id_bytes` | байты `PeerId` |
-| `libp2p_pubkey_proto` | protobuf ключа libp2p |
+| `static_ed_pub` | 32 байта Ed25519 (`[u8; 32]`, без префикса длины) |
+| `peer_id_bytes` | байты `PeerId` (`Vec<u8>`, с `u64le` длиной) |
+| `libp2p_pubkey_proto` | protobuf ключа libp2p (`Vec<u8>`) |
 | `protocol_version` | строка, обязана быть `/void/v1` |
 | `agent_version` | строка агента |
 | `timestamp` | `u64` секунд Unix |
-| `signature` | 64 байта |
+| `signature` | 64 байта (`Vec<u8>`: на проводе `u64le(64) \|\| 64 байта`) |
 
 Подпись Ed25519 на сообщении (не на всём `AuthPayload`):
 
@@ -66,7 +66,7 @@ S → C   frame( AEAD(k2, n=1, confirm || response) )
 
 У инициатора (`direction = c`) после timestamp дописывается PeerId сервера. У принявшего (`direction = s`) в msg2 PeerId клиента ещё нет, и в подпись он не входит.
 
-msg4 — не голый `SeedResponse`. Это bincode структуры с полями `confirm_ts`, `confirm_sig`, `response`. Подпись подтверждения:
+msg4 — не голый `SeedResponse`. Это bincode структуры `SeedDelivery` с полями `confirm_ts` (`u64`), `confirm_sig` (`Vec<u8>`, на проводе `u64le(64) || 64 байта`), `response`. Подпись подтверждения:
 
 ```
 "/void-seed/v1" || "|both|" || e_c || e_s || PeerId сервера || PeerId клиента || timestamp_le
@@ -101,7 +101,12 @@ request = "exchange" || offer || want_max_u32
 
 `SeedEntry` по порядку: `host` (строка), `seed_port` (`u16`), `libp2p_port` (`u16`), `peer_id_b58` (строка), `last_seen` (`u64`).
 
-Это публичные адреса диспетчеров: куда открывать libp2p и куда открывать следующий seed. Секретов в записи нет. Принявший может запомнить наблюдённый адрес TCP; в кадр он его не кладёт, если сам не включил его в `SeedEntry`.
+Это публичные адреса диспетчеров: куда открывать libp2p и куда открывать следующий seed. Секретов в записи нет. По умолчанию диспетчер слушает seed на TCP-порту `4010` (`SEED_PORT`), отвечает не более чем 256 записями (`ANSWER_MAX = 256`), а клиент-диспетчер предлагает до 128 сохранённых записей плюс себя (`want_max = 256`); таймауты: рукопожатие сервера `10 с`, подключение клиента `8 с`, обмен `15 с`. Сервер обновляет запись подключившегося соседа в `NodesStore` его наблюдённым TCP IP (перекрывая `host` из `offer`) и возвращает её другим диспетчерам, исключая самого запрашивающего из его ответа.
+
+> **Известные расхождения в текущей реализации `VOID_node` (`seed_protocol.rs` / `seed_server.rs`):**
+> 1. `server_handshake` инициализирует `Session.send_counter = 0`, поэтому сервер шифрует msg4 с `nonce(0)` вместо нормативного `n = 1` (что не сходится с клиентом `client_exchange`, ожидающим `n = 1`, и повторно использует `(k2, 0)` из msg3).
+> 2. `SeedRequest` и `SeedResponse` аннотированы `#[serde(tag = ...)]` при сериализации `bincode 1.3.3`: при кодировании serde пишет карту с именами полей, а при декодировании bincode возвращает `DeserializeAnyNotSupported`.
+> 3. `seed_protocol::AGENT_VERSION` задан как `"void-bootstrap-node/0.3"`, тогда как Identify в `main.rs` объявляет `"void-bootstrap-node/0.4"`.
 
 | Наблюдатель | Видит | Не видит |
 |-------------|-------|----------|

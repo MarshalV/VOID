@@ -83,27 +83,31 @@ The main desktop is **Tauri 2** (`frontend/` + `src-tauri/`). Optionally a nativ
                              │ void-protocol (re-export)
 ┌────────────────────────────▼────────────────────────────────┐
 │  protocol/void-frames · void-session · void-envelope        │
-│  protocol/void-onion  · void-kad-rules                      │
+│  protocol/void-onion  · void-kad-rules · void-mls           │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-`p2p-messenger` depends on all five crates and on the facade. Call sites still use `void_protocol::…`. A node links `void-frames`, `void-envelope`, and `void-onion`, plus its own swarm. `void-onion` has no libp2p dependency and does not enable `kad`. Its `PeerId` is the multihash bytes; the facade turns that into `libp2p::PeerId`. Session, envelope, and frames use `libp2p-identity` for the Ed25519 bind, which is the same `PeerId` type the client already passes. `void-kad-rules` checks a DHT value and does not open a swarm. The Kademlia `RecordStore` stays on the facade because it needs the `kad` feature.
+`p2p-messenger` depends on `void-frames`, `void-session`, `void-envelope`, `void-onion`, `void-kad-rules`, and the `void-protocol` facade (which also re-exports `void-mls`). Call sites use `void_protocol::…`. A node links `void-frames`, `void-envelope`, `void-onion`, and `void-kad-rules`, plus its own swarm. `void-onion` has no libp2p dependency and does not enable `kad`. Its `PeerId` is the multihash bytes; the facade turns that into `libp2p::PeerId`. Session, envelope, and frames use `libp2p-identity` for the Ed25519 bind, which is the same `PeerId` type the client already passes. `void-kad-rules` checks a DHT value and does not open a swarm. The Kademlia `RecordStore` stays on the facade because it needs the `kad` feature.
 
 | Module | Role |
 |--------|------|
 | `src/network.rs` | Swarm, dial bootstrap, Hop, RR chat, mailbox, gossip |
 | `src/bridge.rs` | Headless runtime for Tauri: snapshot push, not poll |
-| `protocol/void-frames` | `V1Packet` (`Hello`, `Encrypted`, mailbox, onion, …), field limits, JSON and CBOR encode/decode |
-| `protocol/void-session` | Hello bind, `SecureSession` (DH step, header and PeerId in AAD), group roster |
+| `src/app.rs` / `src/ui.rs` / `src/tray_bg.rs` | Optional `egui` desktop UI and system tray |
+| `src/chat_store.rs` / `src/outbox.rs` / `src/shared_chat.rs` | Encrypted chat journal, retry outbox, shared chat model |
+| `src/group_mls.rs` | Client-side OpenMLS group state integration |
+| `protocol/void-frames` | `V1Packet` (`Hello`, `Encrypted`, mailbox, onion, MLS, …), field limits, JSON and CBOR encode/decode |
+| `protocol/void-session` | Hello bind, `SecureSession` (DH step, header and PeerId in AAD, header encryption, ML-KEM-768), group roster |
 | `protocol/void-onion` | Onion v2 when every hop has a descriptor, otherwise v1. Builds without `kad` |
-| `protocol/void-envelope` | A new envelope is sealed to a sealable prekey. Without one it is not created, and the letter stays in `outbox.bin`. The X25519 key derived from the recipient PeerId still opens old letters |
-| `protocol/void-kad-rules` | `dht_record_allowed`: signed unexpired prekey, or a v3 mailbox. Other values are refused |
-| `protocol/` (`void-protocol`) | Thin re-export of the crates above for this release, plus `VoidKadStore` (`protocol/src/kad_store.rs`) |
+| `protocol/void-envelope` | A new envelope is sealed to a sealable prekey (X3DH OPK, ML-KEM-768 hybrid, or signed prekey). Without one it is not created, and the letter stays in `outbox.bin`. The X25519 key derived from the recipient PeerId still opens old letters |
+| `protocol/void-kad-rules` | `dht_record_allowed` / `dht_put_allowed`: signed unexpired prekey on `put`, legacy v3 mailbox/OPK shape recognition |
+| `protocol/void-mls` | OpenMLS 0.9 group messaging (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`) |
+| `protocol/` (`void-protocol`) | Thin re-export of all six crates above, plus `VoidKadStore` (`protocol/src/kad_store.rs`) and vector tests |
 | `src/relay_mailbox.rs` | Local mailbox for LAN without bootstrap: the client stores neighbours’ mail and serves it to the owner on Query. This copy keeps 256 mailboxes; the node and the harness keep 4096 |
 | `src/hello_replay.rs` | Cache of accepted `Hello` ephemeral keys (256 per peer). A `Hello` with `ts == 0` does not reset a live session |
-| `src/vault.rs` / `paths.rs` | Vault, data directory, instance lock |
-| `src/bootstrap.rs` | Seed merge: vault, env, HTTP, built-in list |
-| `src/file_transfer.rs` / `src/voice.rs` | Files and voice |
+| `src/vault.rs` / `paths.rs` / `logging.rs` | Vault, data directory, instance lock, rotating file logger (`void-client.log`) |
+| `src/bootstrap.rs` / `src/rr_codec.rs` | Seed merge (vault, env, HTTP, built-in list) and request-response codec |
+| `src/file_transfer.rs` / `src/voice.rs` / `src/wire_compress.rs` / `src/offline_attach.rs` / `src/metadata_strip.rs` / `src/offline_publish.rs` | Files, voice, `VVAD`/`VZDF` wire compression, offline attachment chunking, file metadata stripping, offline publish |
 | [`spec/`](spec/README.md) | Wire catalog for a second implementation (Russian). Not linked into the desktop |
 | [`spec/vectors/`](spec/vectors/README.md) | Known-answer JSON. `cargo test -p void-protocol --lib vectors` checks the files in git |
 | [`protocol-conformance/`](protocol-conformance) | Two `SecureSession`s and an in-memory dispatcher mailbox. No Tauri, no egui, no vault |
@@ -220,8 +224,9 @@ In the connect field: `multiaddr`, `IP`, or `IP:PORT`. A bootstrap in the seed l
 | `Ack` | RR reply / empty mailbox / node accepted the letter |
 | `MailboxChallengeRequest` / `MailboxChallenge` | nonce and `ts` for a signed fetch. The bootstrap node does not implement these frames: the request is closed and there is no `Ack`. A desktop with no bootstrap does implement them, and serves a LAN box only after `VOID_MAILBOX_QUERY_v1` |
 | `OfflineMailboxStore` / `Query` / `Deliver` | PeerId slot, used when there is no live queue grant. While TCP to the node is up, Store and Query go on that connection, one envelope per Store. `Query` is `{ recipient }` (`ts`, `nonce`, and `sig` are omitted when they are zero). The node returns that slot when the Noise peer is that recipient, then deletes the batch. An onion exit does not drain it. Empty `Deliver` in reply to `Store` is a refusal |
-| `PrekeyPut` / `Get` / `Offer` | Signed prekey plus a batch of one-time keys. The node stores that batch in `node_prekeys.bin`. `Offer` returns the signed prekey and one one-time key, then deletes that key. The next `Get` does not return it. If the offer has no one-time key, the letter is sealed to the signed prekey alone. If nothing sealable comes back, no envelope is created and the letter stays in `outbox.bin`. An unsolicited `Offer` is ignored |
-| `CreateQueue` / `QueueStore` / `QueueQuery` / `QueueDeliver` | Contact queue (`HELLO_CAP_QUEUES`). The owner registers `queue_id`, a write token, and a signature; the grant goes inside E2EE. `QueueStore` is the envelope padded to 64 KiB. With a live grant and TCP to the node, this is the only copy the client sends |
+| `PrekeyPut` / `Get` / `Offer` | Signed prekey plus a batch of one-time keys. The node stores that batch in `node_prekeys.bin` (refusal returns empty `QueueDeliver`). For another peer, `Get` returns `Offer` with the signed prekey and one one-time key, then deletes that key; when the owner queries their own `peer_id`, the node uses `peek` without burning an OPK. If the offer has no one-time key, the letter is sealed to the signed prekey alone (or hybrid ML-KEM-768). If nothing sealable comes back, no envelope is created and the letter stays in `outbox.bin`. An unsolicited `Offer` is ignored |
+| `CreateQueue` / `QueueStore` / `QueueChallengeRequest` / `QueueChallenge` / `QueueQuery` / `QueueDeliver` | Contact queue (`HELLO_CAP_QUEUES`). The owner registers `queue_id`, a write token, and a signature; the grant goes inside E2EE (`queue_grant`). `QueueStore` is the envelope padded to 64 KiB. With a live grant and TCP to the node, this is the primary path (on rejection, the client falls back to `OfflineMailboxStore` for 60 s) |
+| `GroupMls` / `MlsKeyPackage` | OpenMLS group handshakes (`MlsKeyPackage`, max 64 KiB) and group messages/Welcome/Commit (`GroupMls`, max 256 KiB), sent client-to-client on `/void/chat/1.0.0` |
 | `BootstrapGossip` | seed and hop directory, not the mailbox. The node stores a neighbor address when the v1 hop-key signature checks out. An empty `sig2` leaves `learned_epoch` at 0 and the addresses are still written |
 | `DialBack` | “dial me over circuit” |
 | `Onion` / `OnionDrop` | `VOID_ONION_v1`. `OnionDrop` is accepted only from a bootstrap that advertised `;onion=` in its own Identify; inside — only `Hello` / `Encrypted` / `Ack`. The last layer still carries `src` |
@@ -333,11 +338,11 @@ The live route (hop PeerIds) is shown in settings. Old nodes without `;onion=` a
 
 The filename in the offer is seen by whoever terminates the connection (the peer; with `/void/file` — also whoever sees that substream). Over relay without an E2EE offer, metadata should not leak to the node.
 
-On the wire a file is `VZDF` (deflate) when the wrapped bytes are shorter than the original. JPEG, PNG, GIF, WebP, MP3, M4A, AAC, Ogg, Opus, MP4, WebM, MOV, ZIP, gz, xz, 7z, RAR, and FLAC are left unchanged. The offer hash is BLAKE2b-512 of the bytes that are chunked, truncated to 32 bytes (the field is still named `sha256`). After that check the recipient inflates `VZDF` and writes the original file. Offline, the client reads at most 64 MiB and sends `file_chunk` when the wire form is at most 8 MiB. The hash on that path is of the packed bytes. Anything larger waits for a live `VfC1`.
+On the wire a file is `VZDF` (deflate) when the wrapped bytes are shorter than the original (after stripping common image/audio/video/PDF/Office metadata via `metadata_strip`). JPEG, PNG, GIF, WebP, MP3, M4A, AAC, Ogg, Opus, MP4, WebM, MOV, ZIP, gz, xz, 7z, RAR, and FLAC are left unchanged. The offer hash is BLAKE2b-512 of the bytes that are chunked, truncated to 32 bytes (the field is still named `sha256`). After that check the recipient inflates `VZDF` and writes the original file. Offline, the client reads at most 64 MiB and sends `file_chunk` when the wire form is at most 8 MiB. The hash on that path is of the packed bytes. Anything larger waits for a live `VfC1`.
 
 ### Voice (`src/voice.rs`)
 
-Recording is mono 48 kHz 16-bit PCM and stops at 60 seconds (`--voice-record`, `cpal`). A longer WAV already on disk is cut to 60 seconds before send. Into chat — `VoiceMeta` (`duration_secs` ≤ 60); the WAV is sent as a file with auto-accept. On the wire the PCM is IMA ADPCM (`VVAD`, about 1.4 MiB for a full minute). The live offer hash is of those `VVAD` bytes; the recipient checks it, then writes a normal WAV. Offline pieces are `voice_chunk`, at most 3 MiB assembled, then unpacked to WAV with no second hash. Metadata is stripped when possible (`metadata_strip`).
+Recording is mono 48 kHz 16-bit PCM and stops at 60 seconds (`cpal`; helper CLI flags: `--voice-record`, `--voice-play`, `--voice-probe`, `--voice-diag`). A longer WAV already on disk is cut to 60 seconds before send. Into chat — `VoiceMeta` (`duration_secs` ≤ 60); the WAV is sent as a file with auto-accept. On the wire the PCM is IMA ADPCM (`VVAD`, about 1.4 MiB for a full minute). The live offer hash is of those `VVAD` bytes; the recipient checks it, then writes a normal WAV. Offline pieces are `voice_chunk`, at most 3 MiB assembled, then unpacked to WAV with no second hash. Voice WAV files are intentionally skipped by `metadata_strip` (which strips metadata from ordinary file attachments).
 
 ### Groups (`protocol/void-session`)
 
@@ -360,12 +365,13 @@ Directory (override with `VOID_DATA_DIR`):
 | `chat_journal.bin` | Conversations | AES-256-GCM |
 | `outbox.bin` | Undelivered | AES-256-GCM |
 | `files/` | Attachment cache `*.vfc` | AES-256-GCM |
-| `voice/` | WAV | data directory |
-| `void.pwd` | “Remember password” | Windows: Credential Manager + file; otherwise file |
-| `void.instance.lock` | One process per vault | exclusive open |
+| `voice/` | WAV recordings and `void_voice.log` | data directory |
+| `void.pwd` | “Remember password” | Windows: Credential Manager + DPAPI-encrypted file (`windows-dpapi`, fallback AES-256-GCM); Linux/macOS: AES-256-GCM (`VOIDPWD1`, key derived from `$USER` + home path) |
+| `void.instance.lock` | One process per vault | Windows: exclusive `share_mode(0)`; Linux/macOS: plain lock file (single-instance enforced via port `50001` / `tauri-plugin-single-instance`) |
 | `hello_seen.bin` | Last 256 ephemeral keys of accepted `Hello` per peer. A `Hello` with `ts == 0` does not reset a live session | on disk |
-| `offline_prekey.bin` | Current and previous offline-mail prekey secrets | on disk |
+| `offline_prekey.bin` | Current and previous signed-prekey secrets, 16 one-time prekey secrets, spent OPK IDs, and ML-KEM-768 decapsulation keys | unencrypted bincode on disk |
 | `relay_mailbox.bin` | Local mailbox only on LAN without bootstrap | on disk, unsealed (unlike the node) |
+| `void-client.log` / `void-client.log.1` | Rotating client log (5 MiB rotation; placed next to the executable if writable, else in `VOID_DATA_DIR`) | plain text |
 
 > Never give the vault password together with `void.key` and `vault.bin`.
 
@@ -399,9 +405,9 @@ One node is the normal mode for current VOID (discovery, Hop, mailbox). The Hop 
 
 - **Language:** Rust 2021
 - **Network:** libp2p 0.56
-- **Desktop:** Tauri 2.6 (`frontend/` + `src-tauri/`); optional egui 0.29 (`egui-ui`)
+- **Desktop:** Tauri 2.6 (`frontend/` + `src-tauri/`, UI i18n in `ru`/`en`/`fr`/`de`/`es`/`it`); optional egui 0.29 (`egui-ui`, default crate feature)
 - **Audio:** cpal + hound; WinMM fallback on Windows
-- **Crypto:** x25519-dalek, chacha20poly1305, aes-gcm, argon2, hkdf, blake2, zeroize
+- **Crypto & compression:** x25519-dalek, curve25519-dalek, ml-kem, openmls / openmls_rust_crypto, chacha20poly1305, aes-gcm, argon2, hkdf, sha2, blake2, zeroize, flate2
 
 The Tauri package (`src-tauri`) depends on `p2p-messenger` with `default-features = false` — no egui.
 
@@ -414,8 +420,8 @@ You need **Rust** ≥ 1.77.2 (`stable`) and [Tauri CLI](https://v2.tauri.app/sta
 ### Tauri (main client)
 
 ```bash
-git clone https://github.com/MarshalV/p2p-messenger.git
-cd p2p-messenger
+git clone https://github.com/MarshalV/VOID.git
+cd VOID
 cargo tauri dev
 # release (MSI/NSIS/deb/dmg):
 cargo tauri build
@@ -450,18 +456,17 @@ On first launch you set a vault password. A nickname like `User_1A2B` can be cha
 | `VOID_DATA_DIR` | Data directory instead of `%APPDATA%\VOID` |
 | `VOID_BOOTSTRAP` | comma-separated multiaddrs |
 | `VOID_BOOTSTRAP_URL` | URL of a text seed list |
-| `VOID_BOOTSTRAP_PUBLIC_LIST_URL` | Public URL baked into the build |
-| `VOID_SKIP_PUBLIC_BOOTSTRAP_LIST` | Do not fetch the built-in public list |
+| `VOID_SKIP_PUBLIC_BOOTSTRAP_LIST` | Do not fetch the built-in public list (compile-time constant `VOID_BOOTSTRAP_PUBLIC_LIST_URL` in `src/bootstrap.rs`) |
 | `VOID_BOOTSTRAP_TRUSTED_HOSTS` | Allowed hosts for the URL list |
 | `VOID_BOOTSTRAP_TLS_LEAF_SHA256` | Pin SHA-256 of the HTTPS leaf DER |
 | `VOID_BOOTSTRAP_SIGNING_PUB_HEX` | Ed25519 for list signature |
 | `VOID_BOOTSTRAP_URL_SIG_HEX` | Signature of the URL-list body |
 | `VOID_DISABLE_MDNS` | Disable LAN discovery |
 | `VOID_ENABLE_NAT` | `1` — enable DCUtR, AutoNAT, UPnP (off by default) |
-| `VOID_APPLY_FIREWALL_RULE` | Allow firewall edits (Windows/macOS) |
+| `VOID_APPLY_FIREWALL_RULE` | Allow firewall edits (`egui-ui` build only, Windows/macOS) |
 | `VOID_SKIP_SUBNETS` | Extra CIDRs of “junk” listen addresses |
 | `VOID_BUILTIN_BOOTSTRAP` | Bake seeds in at build time |
-| `RUST_LOG` | Default **warn**; `void_net=debug` — addresses in logs |
+| `RUST_LOG` | Default `p2p_messenger=debug,libp2p=warn`; `void_net=debug` — addresses in logs |
 
 What the node still sees: [Privacy](#privacy-and-threat-model).
 
@@ -506,8 +511,11 @@ Node-to-node list exchange (not client chat): X25519 PFS, HKDF-SHA-512, ChaCha20
 | File | What | Share |
 |------|------|-------|
 | `bootstrap_peer.key` | Node identity | **no** |
-| `known_nodes.json` | Other bootstraps | yes (public addresses) |
-| `relay_mailbox.bin` | Offline envelopes (encrypted with a key from `bootstrap_peer.key`; slots are hashes) | **no** |
+| `known_nodes.json` | Other bootstraps (AEAD-sealed `VNS1` with key from `bootstrap_peer.key`) | **no** (cannot be read without `bootstrap_peer.key`) |
+| `relay_mailbox.bin` | Offline envelopes (encrypted `VRM3`/`VRM2` with a key from `bootstrap_peer.key`; slots are hashes) | **no** |
+| `node_prekeys.bin` | Signed prekeys and one-time prekey pool (encrypted `NPK1` with `VOID_PREKEY_v1`) | **no** |
+| `onion.key` | Hop X25519 secret(s) for `VOID_ONION_v1`/`v2` (7-day rotation + 1-day grace) | **no** |
+| `void.lang` | Saved startup language (`en`/`ru`/`ch`/`fr`) | yes (non-sensitive) |
 
 #### Node environment
 
@@ -517,6 +525,13 @@ Node-to-node list exchange (not client chat): X25519 PFS, HKDF-SHA-512, ChaCha20
 | `SEED_PORT` | `4010` | `/void-seed/v1` |
 | `SEED_BIND` | `0.0.0.0:$SEED_PORT` | seed bind |
 | `PUBLIC_HOST` | empty | advertised host |
+| `PUBLIC_LIBP2P_PORT` | empty | external libp2p TCP port (if different from `LISTEN_PORT`) |
+| `PUBLIC_SEED_PORT` | empty | external seed TCP port (if different from `SEED_PORT`) |
+| `AUTO_PORT_FORWARD` | `0` | `1` — UPnP TCP mapping for `LISTEN_PORT` and `SEED_PORT` |
+| `CLOUDPUB_CONFIG` | auto-search | path to CloudPub (`clo`) config |
+| `CLOUDPUB_AUTO_PUBLISH` | `0` | `1` — auto-publish ports via CloudPub (`clo`) |
+| `VOID_OPERATOR` | empty | operator label advertised in Identify (`;op=...`, ≤ 32 bytes) |
+| `VOID_LANG` | empty | startup language (`en`, `ru`, `ch`, `fr`) |
 | `RUST_LOG` | `info` | logs |
 
 ```bash
@@ -543,7 +558,7 @@ Three checks, none of them opens a window:
 
 | Check | Command | What is green |
 |-------|---------|----------------|
-| Wire crates | `cargo test -p void-frames -p void-session -p void-envelope -p void-onion -p void-kad-rules` | Frames, Hello and ratchet, envelope, onion (no `kad`), DHT value check |
+| Wire crates | `cargo test -p void-frames -p void-session -p void-envelope -p void-onion -p void-kad-rules -p void-mls` | Frames, Hello and ratchet, envelope, onion (no `kad`), DHT value check, OpenMLS |
 | Facade and vectors | `cargo test -p void-protocol --lib` | The re-export still type-checks, and the JSON in [`spec/vectors/`](spec/vectors/README.md) matches |
 | Harness | `cargo test -p protocol-conformance` | Two `SecureSession`s exchange Hello and ratchet frames. `MailboxNode` applies the node rules for `Store` / `Query` |
 | CI | [`.github/workflows/protocol.yml`](.github/workflows/protocol.yml) | Facade vectors and the harness on push and pull request |
@@ -610,7 +625,7 @@ The running node does not speak MLS. These frames are client-to-client on `/void
 
 ### G. Header encryption, hybrid Hello, and checks
 
-Hello bit `16` is `HELLO_CAP_HEADER_ENC`. When the peer announced it, the Double Ratchet header is sealed with its own key. The clear `dh_pub`, `pn`, and `n` are zeros. The sealed header is a random 12-byte nonce plus ChaCha20-Poly1305. Header keys come from the shared root before Alice's kickoff. A clear-header peer is unchanged. Offline mail with a sealed header uses tag `5`.
+Hello bit `16` is `HELLO_CAP_HEADER_ENC`. When the peer announced it, the Double Ratchet header is sealed with its own key. The clear `dh_pub`, `pn`, and `n` are zeros. The sealed header is a random 12-byte nonce plus ChaCha20-Poly1305. Header keys come from the shared root before Alice's kickoff. A clear-header peer is unchanged. Live `Encrypted` mail inside an Onion v2 cell with a sealed header uses tag `5`.
 
 Hello bit `32` is `HELLO_CAP_PQ`. The first Hello carries an ML-KEM-768 encapsulation key. The reply carries the ciphertext. `transport_sig` stays the v3 binding, so an old client still verifies it. `pq_sig` is a second signature over that binding plus the KEM bytes. The session root mixes the KEM secret only when both sides have it. A PQ bit with a bad or missing ciphertext does not open a session. Prekey v3 signs the X25519 key and the encapsulation key (`VOID_PREKEY_SIG_V3`, DHT mark `0x03`). A hybrid offline letter keeps the same envelope fields and prefixes the ciphertext with `VQK1` and the KEM ciphertext. The node forwards that blob and checks the v3 prekey signature. The seed list in msg4 is accepted only after the server signs both PeerIds and a timestamp.
 
