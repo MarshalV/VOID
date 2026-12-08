@@ -4968,8 +4968,12 @@ pub async fn run_chat_network(
         let mut hop_listen_after: HashMap<PeerId, Instant> = HashMap::new();
         let mut bootstrap_hop_addr: HashMap<PeerId, Multiaddr> = HashMap::new();
         let mut kad_bootstrap_after: Option<Instant> = None;
-        // Consecutive ping failures for chat peers → drop zombie after threshold.
+        // Consecutive ping failures → drop zombie after threshold (both chat peers and bootstraps).
         let mut peer_ping_fail_streak: HashMap<PeerId, u32> = HashMap::new();
+        // Consecutive RR Timeout failures on a bootstrap (e.g. OfflineMailboxQuery) → drop zombie TCP.
+        let mut bootstrap_rr_timeout_streak: HashMap<PeerId, u32> = HashMap::new();
+        // Per-message OutFailure immediate-resend counter (prevents infinite 10s onion resend storms).
+        let mut msg_outfail_retries: HashMap<String, u8> = HashMap::new();
         // Throttle contact dials when chasing via bootstrap circuit.
         let mut contact_dial_at: HashMap<PeerId, Instant> = HashMap::new();
         let mut outgoing_transfers: HashMap<[u8; 16], file_transfer::OutgoingTransfer> =
@@ -8591,6 +8595,8 @@ pub async fn run_chat_network(
                                         }
                                     }
                                     let response = response.packet;
+                                    // Любой ответ RR от пира подтверждает, что TCP-канал живой.
+                                    bootstrap_rr_timeout_streak.remove(&peer);
                                     // PrekeyPut → ответ. Раньше он игнорировался: если нода
                                     // отклоняла ключ (подпись/срок/запись на диск), клиент
                                     // считал публикацию успешной и молча ждал вечно.
@@ -8941,6 +8947,7 @@ pub async fn run_chat_network(
                                             } else if let Some((delivered_peer, message_id, _)) =
                                                 outbound_msg_requests.remove(&request_id)
                                             {
+                                                msg_outfail_retries.remove(&message_id);
                                                 debug!(
                                                     "[{}] ✅ RR: Доставка подтверждена пиром {} msg {}",
                                                     now,
@@ -9851,6 +9858,27 @@ pub async fn run_chat_network(
                                     &qs[..8.min(qs.len())],
                                     error
                                 );
+                                if bootstrap_peer_ids.contains(&q_peer)
+                                    && matches!(
+                                        error,
+                                        libp2p::request_response::OutboundFailure::Timeout
+                                    )
+                                {
+                                    let streak = bootstrap_rr_timeout_streak
+                                        .entry(q_peer)
+                                        .and_modify(|n| *n = n.saturating_add(1))
+                                        .or_insert(1);
+                                    if *streak >= 3 {
+                                        warn!(
+                                            "VOID: bootstrap {} дал {} подряд RR Timeout — рвём zombie TCP и переподключаемся",
+                                            &qs[..12.min(qs.len())],
+                                            *streak
+                                        );
+                                        bootstrap_rr_timeout_streak.remove(&q_peer);
+                                        peer_ping_fail_streak.remove(&q_peer);
+                                        let _ = swarm.disconnect_peer_id(q_peer);
+                                    }
+                                }
                             }
                             let _ = onion_take_outbound(&request_id);
                             let was_chunk = outbound_chunk_requests.remove(&request_id);
@@ -9873,11 +9901,21 @@ pub async fn run_chat_network(
                             if let Some((msg_peer, mid, json)) = was_msg {
                                 let has_session = sessions.contains_key(&msg_peer);
                                 let live = swarm.is_connected(&msg_peer);
-                                if has_session && live {
-                                    // Сессия жива (файлы уже ходят) — не паркуем в
-                                    // pending_messages до нового Hello: иначе ○ навсегда.
+                                let failed_on_onion_hop = peer != msg_peer;
+                                if msg_outfail_retries.len() >= 1024 {
+                                    msg_outfail_retries.clear();
+                                }
+                                let retry_count = {
+                                    let e = msg_outfail_retries.entry(mid.clone()).or_insert(0);
+                                    *e = e.saturating_add(1);
+                                    *e
+                                };
+                                if has_session && live && !failed_on_onion_hop && retry_count <= 1 {
+                                    // Однократный повтор по прямому соединению при живой E2EE.
+                                    // При сбое на onion-hop или повторном сбое НЕ крутим бесконечный
+                                    // цикл (иначе сжигаются ключи ratchet и забивается нода).
                                     debug!(
-                                        "↻ RR OutFailure msg {} к {} при живой E2EE — сразу resend",
+                                        "↻ RR OutFailure msg {} к {} при живой E2EE — разовый resend",
                                         &mid[..8.min(mid.len())],
                                         &msg_peer.to_string()[..8]
                                     );
@@ -9896,6 +9934,13 @@ pub async fn run_chat_network(
                                     )
                                     .await;
                                 } else {
+                                    debug!(
+                                        "⏸ RR OutFailure msg {} к {} (via {}, retry #{}) — в pending_messages",
+                                        &mid[..8.min(mid.len())],
+                                        &msg_peer.to_string()[..8],
+                                        &peer.to_string()[..8],
+                                        retry_count
+                                    );
                                     requeue_pending_chat_json(
                                         &mut pending_messages,
                                         msg_peer,
@@ -10233,6 +10278,7 @@ pub async fn run_chat_network(
                             reconnect_queue.remove(&peer_id);
                             bootstrap_fail_streak.remove(&peer_id);
                             peer_ping_fail_streak.remove(&peer_id);
+                            bootstrap_rr_timeout_streak.remove(&peer_id);
                             flush_pending_relay_for_peer(
                                 &mut swarm,
                                 &mut pending_relay,
@@ -10517,6 +10563,7 @@ pub async fn run_chat_network(
                                     .await;
                             }
                             peer_ping_fail_streak.remove(&peer_id);
+                            bootstrap_rr_timeout_streak.remove(&peer_id);
 
                             // E2EE: при обрыве TCP/QUIC сбрасываем криптосостояние с пиром.
                             // Иначе после рестарта одного клиента второй держит «старый» ratchet
@@ -11083,12 +11130,20 @@ pub async fn run_chat_network(
                                         e
                                     );
                                     if bootstrap_peer_ids.contains(&peer) {
-                                        // Пока Hop не встал, ping timeout на ноде —
-                                        // не рвём единственный TCP (иначе «нет связи
-                                        // с bootstrap» и набор больше не идёт).
-                                        if hop_reservation_confirmed(&swarm) && *streak >= 8 {
+                                        // Не ждём hop_reservation_confirmed: при zombie TCP
+                                        // Hop никогда не подтвердится (deadlock — ping fail #13/#14+
+                                        // бесконечно). После 3 подряд сбоев ping рвём zombie TCP;
+                                        // ConnectionClosed сразу запустит dial_missing_bootstraps.
+                                        if *streak >= 3 {
+                                            let ps = peer.to_string();
+                                            warn!(
+                                                "VOID: bootstrap {} не отвечает на ping (#{}) — рвём zombie TCP и переподключаемся",
+                                                &ps[..12.min(ps.len())],
+                                                *streak
+                                            );
                                             let _ = swarm.disconnect_peer_id(peer);
                                             peer_ping_fail_streak.remove(&peer);
+                                            bootstrap_rr_timeout_streak.remove(&peer);
                                         }
                                     } else if *streak >= 2 {
                                         // Zombie: Mac «в сети», Windows нет / RR мёртв.
