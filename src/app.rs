@@ -5112,13 +5112,15 @@ impl App {
 
             // Фаза 1: ждём `RESEND_GRACE` после последней попытки, потом дёргаем DHT.
             if !p.dht_kicked && now.duration_since(p.last_send_at) >= RESEND_GRACE {
-                let name_short = format!("{}…", &p.peer.to_string()[..10]);
-                toasts.push((
-                    format!("⏳ Ищу пира {} через DHT…", name_short),
-                    ToastKind::Info,
-                    TOAST_TTL_SHORT,
-                ));
-                search_cmds.push(p.peer);
+                if !search_cmds.contains(&p.peer) {
+                    let name_short = format!("{}…", &p.peer.to_string()[..10]);
+                    toasts.push((
+                        format!("⏳ Ищу пира {} через DHT…", name_short),
+                        ToastKind::Info,
+                        TOAST_TTL_SHORT,
+                    ));
+                    search_cmds.push(p.peer);
+                }
                 p.dht_kicked = true;
                 p.dht_kicked_at = Some(now);
             }

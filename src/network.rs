@@ -1,6 +1,6 @@
 //! libp2p swarm, сетевой цикл и события UI ↔ сеть.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -2636,7 +2636,8 @@ fn seal_and_publish_offline_batch(
     if let Some(h) = &handoff {
         let tracked = outbound_mailbox_stores
             .values()
-            .any(|e| Arc::ptr_eq(&e.handoff, h));
+            .any(|e| Arc::ptr_eq(&e.handoff, h))
+            || pending_store_has_handoff(h);
         let queued = pending_relay_gates.values().any(|g| Arc::ptr_eq(g, h));
         if !tracked && !queued && !accept_dht_as_full_handoff(&sealed, allow_dht) {
             warn!("VOID: нет bootstrap-ноды для offline (после prekey)");
@@ -2769,6 +2770,183 @@ struct MailboxStoreEntry {
 }
 
 type MailboxStoreTrack = HashMap<libp2p::request_response::OutboundRequestId, MailboxStoreEntry>;
+
+/// Maximum concurrent `QueueStore` / `OfflineMailboxStore` RR streams in flight per bootstrap
+/// destination. Without this cap, uploading a multi-megabyte offline file (200–350 chunks) fires
+/// 300+ simultaneous `QueueStore` streams, saturates `max_concurrent_streams(256)` / yamux, and
+/// causes `libp2p_request_response` to drop inbound `OnionDeliver` / `Hello` / `Delivered` streams.
+const MAX_INFLIGHT_MAILBOX_STORES_PER_DEST: usize = 12;
+
+struct QueuedMailboxStore {
+    dest: PeerId,
+    recipient: PeerId,
+    packet: V1Packet,
+    outer_ids: Vec<String>,
+    handoff: Option<Arc<ActiveHandoff>>,
+    queue_fallback: Option<([u8; 32], OfflineEnvelope)>,
+    log_direct_batch: bool,
+}
+
+fn pending_store_queue() -> std::sync::MutexGuard<'static, VecDeque<QueuedMailboxStore>> {
+    static Q: OnceLock<Mutex<VecDeque<QueuedMailboxStore>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn pending_store_has_handoff(handoff: &Arc<ActiveHandoff>) -> bool {
+    pending_store_queue().iter().any(|q| {
+        q.handoff
+            .as_ref()
+            .is_some_and(|h| Arc::ptr_eq(h, handoff))
+    })
+}
+
+fn pending_store_has_recipient(recipient: PeerId) -> bool {
+    pending_store_queue()
+        .iter()
+        .any(|q| q.recipient == recipient)
+}
+
+fn pending_store_fail_for_dest(dest: PeerId, store_track: &MailboxStoreTrack) {
+    let mut dropped: Vec<Arc<ActiveHandoff>> = Vec::new();
+    {
+        let mut q = pending_store_queue();
+        let mut kept = VecDeque::with_capacity(q.len());
+        while let Some(item) = q.pop_front() {
+            if item.dest == dest {
+                if let Some(h) = item.handoff {
+                    dropped.push(h);
+                }
+            } else {
+                kept.push_back(item);
+            }
+        }
+        *q = kept;
+    }
+    for h in dropped {
+        let still = store_track.values().any(|e| Arc::ptr_eq(&e.handoff, &h))
+            || pending_store_has_handoff(&h);
+        if !still {
+            h.note_fail();
+        }
+    }
+}
+
+fn pump_mailbox_stores(
+    swarm: &mut libp2p::Swarm<ChatBehaviour>,
+    store_track: &mut MailboxStoreTrack,
+) {
+    let mut to_send: Vec<QueuedMailboxStore> = Vec::new();
+    let mut inflight_by_dest: HashMap<PeerId, usize> = HashMap::new();
+    for entry in store_track.values() {
+        *inflight_by_dest.entry(entry.dest).or_insert(0) += 1;
+    }
+    {
+        let mut q = pending_store_queue();
+        let mut deferred = VecDeque::new();
+        while let Some(item) = q.pop_front() {
+            if !swarm.is_connected(&item.dest) {
+                deferred.push_back(item);
+                continue;
+            }
+            let count = inflight_by_dest.entry(item.dest).or_insert(0);
+            if *count < MAX_INFLIGHT_MAILBOX_STORES_PER_DEST {
+                *count += 1;
+                to_send.push(item);
+            } else {
+                deferred.push_back(item);
+            }
+        }
+        *q = deferred;
+    }
+    for item in to_send {
+        if item.log_direct_batch {
+            let ds = item.dest.to_string();
+            let recip = item.recipient.to_string();
+            let first = item
+                .outer_ids
+                .first()
+                .map(|s| &s[..8.min(s.len())])
+                .unwrap_or("?");
+            debug!(
+                "[mailbox] 📦 OfflineMailboxStore → {} (получатель {}, {} шт., first {})",
+                &ds[..16.min(ds.len())],
+                &recip[..16.min(recip.len())],
+                item.outer_ids.len(),
+                first
+            );
+        }
+        let rid = rr_send(swarm, &item.dest, item.packet);
+        track_mailbox_rr(
+            rid,
+            store_track,
+            &item.handoff,
+            item.recipient,
+            item.outer_ids,
+            item.dest,
+            item.queue_fallback,
+        );
+    }
+}
+
+/// Prioritize text/control offline items ahead of file/voice chunks so a short message is
+/// never head-of-line blocked behind hundreds of chunks of an older large attachment.
+fn prioritize_offline_outbox_items(items: &mut [OfflineOutboxItem]) {
+    items.sort_by_key(|item| {
+        if item.kind == crate::offline_mail::OFFLINE_FILE_CHUNK_KIND
+            || item.kind == crate::offline_mail::OFFLINE_VOICE_CHUNK_KIND
+        {
+            1u8
+        } else {
+            0u8
+        }
+    });
+}
+
+/// A `Hello` carrying a non-empty ML-KEM ciphertext (`kem_ct`) is strictly a Responder reply,
+/// never an Initiator request. If we no longer have a matching `pending_handshakes` entry
+/// (e.g., an earlier queued duplicate reply arrived out of order after our session is already
+/// established), we must ignore it instead of tearing down the live session.
+fn should_ignore_incoming_hello_as_stale_reply(
+    has_pending_handshake: bool,
+    kem_ct_non_empty: bool,
+) -> bool {
+    !has_pending_handshake && kem_ct_non_empty
+}
+
+/// Reject out-of-order older `Hello` frames (e.g. a stale `Hello` flushed from a node's
+/// `pending_onion` buffer after a newer `Hello` already established a session).
+fn incoming_hello_is_older_ts(last_ts: Option<u64>, ts: u64) -> bool {
+    ts > 0 && last_ts.is_some_and(|prev| ts < prev)
+}
+
+/// Decide whether a peer's E2EE session appears silently desynced (common over onion where
+/// `V2Mail::Encrypted` omits sender identity and trial-decrypt misses cannot directly signal
+/// `Hello` back): session is not brand-new, no packet has decrypted from the peer recently,
+/// and multiple send retries went unacknowledged outside the reset cooldown.
+fn should_reset_stale_e2ee_session(
+    session_age: Duration,
+    last_decrypted_age: Option<Duration>,
+    unacked_retries: u32,
+    since_last_reset: Option<Duration>,
+) -> bool {
+    const MIN_SESSION_AGE: Duration = Duration::from_secs(4);
+    const RECENT_DECRYPT_GRACE: Duration = Duration::from_secs(4);
+    const RESET_COOLDOWN: Duration = Duration::from_secs(12);
+    const MIN_UNACKED_RETRIES: u32 = 2;
+
+    if session_age < MIN_SESSION_AGE || unacked_retries < MIN_UNACKED_RETRIES {
+        return false;
+    }
+    if last_decrypted_age.is_some_and(|d| d < RECENT_DECRYPT_GRACE) {
+        return false;
+    }
+    if since_last_reset.is_some_and(|d| d < RESET_COOLDOWN) {
+        return false;
+    }
+    true
+}
 
 /// Maps v3 envelope `outer_id` → original `OfflineOutboxItem.message_id` so `stored_mail_ids`
 /// deduplicates already-uploaded items instead of re-sealing/re-uploading them every retry.
@@ -2982,19 +3160,27 @@ fn dispatch_mailbox_stores(
         if connected {
             if let Some(g) = active_grant {
                 if let Some(extra) = queue_store_packet(env, Some(g)) {
-                    let rid = rr_send(swarm, &dest, extra);
                     if queue_only {
-                        track_mailbox_rr(
-                            rid,
-                            store_track,
-                            handoff,
-                            recipient,
-                            vec![env.message_id.clone()],
+                        pending_store_queue().push_back(QueuedMailboxStore {
                             dest,
-                            Some((g.queue_id, env.clone())),
-                        );
+                            recipient,
+                            packet: extra,
+                            outer_ids: vec![env.message_id.clone()],
+                            handoff: handoff.clone(),
+                            queue_fallback: Some((g.queue_id, env.clone())),
+                            log_direct_batch: false,
+                        });
                         continue;
                     }
+                    pending_store_queue().push_back(QueuedMailboxStore {
+                        dest,
+                        recipient,
+                        packet: extra,
+                        outer_ids: vec![env.message_id.clone()],
+                        handoff: None,
+                        queue_fallback: None,
+                        log_direct_batch: false,
+                    });
                 }
             }
             direct_legacy.push(env.clone());
@@ -3018,36 +3204,24 @@ fn dispatch_mailbox_stores(
         queued.push(env.clone());
     }
     if !direct_legacy.is_empty() {
-        let ds = dest.to_string();
         for batch in batch_peer_mailbox_envelopes(&direct_legacy) {
             let ids: Vec<String> = batch.iter().map(|e| e.message_id.clone()).collect();
-            let first = ids
-                .first()
-                .map(|s| &s[..8.min(s.len())])
-                .unwrap_or("?");
-            debug!(
-                "[mailbox] 📦 OfflineMailboxStore → {} (получатель {}, {} шт., first {})",
-                &ds[..16.min(ds.len())],
-                &recip[..16.min(recip.len())],
-                batch.len(),
-                first
-            );
             let packet = V1Packet::OfflineMailboxStore {
                 recipient: recip.clone(),
                 envelopes: batch,
             };
-            let rid = rr_send(swarm, &dest, packet);
-            track_mailbox_rr(
-                rid,
-                store_track,
-                handoff,
-                recipient,
-                ids,
+            pending_store_queue().push_back(QueuedMailboxStore {
                 dest,
-                None,
-            );
+                recipient,
+                packet,
+                outer_ids: ids,
+                handoff: handoff.clone(),
+                queue_fallback: None,
+                log_direct_batch: true,
+            });
         }
     }
+    pump_mailbox_stores(swarm, store_track);
     if queued.is_empty() {
         return false;
     }
@@ -4802,6 +4976,10 @@ pub async fn run_chat_network(
         let mut void_bootstraps = void_bootstraps;
         let mut sessions: HashMap<PeerId, crypto::SecureSession> = HashMap::new();
         let mut session_established_at: HashMap<PeerId, Instant> = HashMap::new();
+        let mut last_hello_ts: HashMap<PeerId, u64> = HashMap::new();
+        let mut last_peer_decrypted_at: HashMap<PeerId, Instant> = HashMap::new();
+        let mut session_unacked_retries: HashMap<PeerId, u32> = HashMap::new();
+        let mut last_dead_session_reset_at: HashMap<PeerId, Instant> = HashMap::new();
         let mut pending_handshakes: HashMap<PeerId, PendingHandshake> = HashMap::new();
         let mut handshake_started: HashMap<PeerId, Instant> = HashMap::new();
         let mut hello_replay = crate::hello_replay::HelloReplayCache::load();
@@ -5866,6 +6044,55 @@ pub async fn run_chat_network(
                                             &peer_id.to_string()[..8]
                                         );
                                     }
+                                    let mut force_dead_session_reset = false;
+                                    if is_retry && sessions.contains_key(&peer_id) {
+                                        let session_age = session_established_at
+                                            .get(&peer_id)
+                                            .map(|t| t.elapsed())
+                                            .unwrap_or_default();
+                                        let last_dec_age = last_peer_decrypted_at
+                                            .get(&peer_id)
+                                            .map(|t| t.elapsed());
+                                        let since_reset = last_dead_session_reset_at
+                                            .get(&peer_id)
+                                            .map(|t| t.elapsed());
+                                        let retries = session_unacked_retries
+                                            .entry(peer_id)
+                                            .and_modify(|n| *n = n.saturating_add(1))
+                                            .or_insert(1);
+                                        let has_path = connected
+                                            || onion_rt_hops_for(
+                                                peer_id,
+                                                swarm.connected_peers().copied(),
+                                            )
+                                            .is_some();
+                                        if has_path
+                                            && should_reset_stale_e2ee_session(
+                                                session_age,
+                                                last_dec_age,
+                                                *retries,
+                                                since_reset,
+                                            )
+                                        {
+                                            warn!(
+                                                "[{}] 🔄 E2EE: нет подтверждений от {} ({} повтор.) — сброс зависшей сессии и новый Hello",
+                                                now,
+                                                &peer_id.to_string()[..8],
+                                                *retries
+                                            );
+                                            force_dead_session_reset = true;
+                                            last_dead_session_reset_at
+                                                .insert(peer_id, Instant::now());
+                                            session_unacked_retries.remove(&peer_id);
+                                            drop_e2ee_session(
+                                                &mut sessions,
+                                                &mut session_established_at,
+                                                peer_id,
+                                            );
+                                            pending_handshakes.remove(&peer_id);
+                                            handshake_started.remove(&peer_id);
+                                        }
+                                    }
                                     if sessions.contains_key(&peer_id) {
                                         let msg_id_for_send =
                                             chat_message_id_from_json(json_data.as_slice());
@@ -5923,7 +6150,15 @@ pub async fn run_chat_network(
                                         // dials without circuit addrs and fails → stuck ○.
                                         // Never force Hello on normal send — that clobbers
                                         // an in-flight ephem secret and breaks the ratchet.
-                                        if connected {
+                                        // Exception: dead-session reset over live TCP or onion.
+                                        let can_hello = connected
+                                            || (force_dead_session_reset
+                                                && onion_rt_hops_for(
+                                                    peer_id,
+                                                    swarm.connected_peers().copied(),
+                                                )
+                                                .is_some());
+                                        if can_hello {
                                             let _ = ensure_e2ee_handshake_started(
                                                 &mut swarm,
                                                 &local_key,
@@ -5934,7 +6169,7 @@ pub async fn run_chat_network(
                                                 &mut pending_handshakes,
                                                 &mut handshake_started,
                                                 &now,
-                                                false,
+                                                force_dead_session_reset,
                                             )
                                             .await;
                                         }
@@ -6860,7 +7095,7 @@ pub async fn run_chat_network(
                                             bootstrap_peer_ids.contains(p) && *p != local_peer_id
                                         })
                                         .collect();
-                                    let batch: Vec<_> = batch
+                                    let mut batch: Vec<_> = batch
                                         .into_iter()
                                         .filter(|item| {
                                             let Some(nodes) = stored_mail_ids
@@ -6879,12 +7114,14 @@ pub async fn run_chat_network(
                                         recip_done(true);
                                         continue;
                                     }
+                                    prioritize_offline_outbox_items(&mut batch);
                                     let busy = outbound_prekey_gets
                                         .values()
                                         .any(|(r, _, _)| *r == recipient)
                                         || outbound_mailbox_stores
                                             .values()
-                                            .any(|e| e.recipient == recipient);
+                                            .any(|e| e.recipient == recipient)
+                                        || pending_store_has_recipient(recipient);
                                     if busy {
                                         recip_done(false);
                                         continue;
@@ -7261,6 +7498,12 @@ pub async fn run_chat_network(
                                                                 ciphertext,
                                                             };
                                                         }
+                                                    } else {
+                                                        debug!(
+                                                            "[{}] 🧅 OnionDeliver V2Mail::Encrypted: не расшифрован ни одной из {} сессий — игнор",
+                                                            now,
+                                                            sessions.len()
+                                                        );
                                                     }
                                                 }
                                                 Some(V2Mail::Mailbox { .. }) => {
@@ -7744,9 +7987,43 @@ pub async fn run_chat_network(
                                                         onion_reply,
                                                         V1Packet::Ack,
                                                     );
-                                                } else if let Some((local_ephem_secret, kem_dk)) =
-                                                    pending_handshakes.remove(&peer)
+                                                } else if should_ignore_incoming_hello_as_stale_reply(
+                                                    pending_handshakes.contains_key(&peer),
+                                                    !kem_ct.is_empty(),
+                                                ) {
+                                                    debug!(
+                                                        "[{}] 🔁 E2EE: запоздалый ответ Hello от {} (kem_ct без pending) — живую сессию не трогаю",
+                                                        now,
+                                                        &peer.to_string()[..8]
+                                                    );
+                                                    rr_reply(
+                                                        &mut swarm,
+                                                        &mut channel,
+                                                        onion_reply,
+                                                        V1Packet::Ack,
+                                                    );
+                                                } else if pending_handshakes.contains_key(&peer)
+                                                    && (caps & crate::protocol::HELLO_CAP_PQ != 0)
+                                                    && kem_ct.is_empty()
+                                                    && local_peer_id < peer
                                                 {
+                                                    debug!(
+                                                        "[{}] ⏳ E2EE: встречный Hello от {} при активном pending (мы initiator) — ждём ответ",
+                                                        now,
+                                                        &peer.to_string()[..8]
+                                                    );
+                                                    rr_reply(
+                                                        &mut swarm,
+                                                        &mut channel,
+                                                        onion_reply,
+                                                        V1Packet::Ack,
+                                                    );
+                                                } else if pending_handshakes.contains_key(&peer)
+                                                    && (caps & crate::protocol::HELLO_CAP_PQ == 0
+                                                        || !kem_ct.is_empty())
+                                                {
+                                                    let (local_ephem_secret, kem_dk) =
+                                                        pending_handshakes.remove(&peer).expect("checked");
                                                     handshake_started.remove(&peer);
                                                     drop_e2ee_session(
                                                         &mut sessions,
@@ -7801,6 +8078,10 @@ pub async fn run_chat_network(
                                                         peer,
                                                         session,
                                                     );
+                                                    session_unacked_retries.remove(&peer);
+                                                    if ts > 0 {
+                                                        last_hello_ts.insert(peer, ts);
+                                                    }
                                                     debug!(
                                                         "[{}] 🤝 E2EE: сессия (onion Hello) с {}",
                                                         now,
@@ -7834,6 +8115,22 @@ pub async fn run_chat_network(
                                                         &now,
                                                     )
                                                     .await;
+                                                } else if incoming_hello_is_older_ts(
+                                                    last_hello_ts.get(&peer).copied(),
+                                                    ts,
+                                                ) {
+                                                    debug!(
+                                                        "[{}] 🔁 E2EE: устаревший Hello от {} (ts={}) — игнор, сессию не трогаю",
+                                                        now,
+                                                        &peer.to_string()[..8],
+                                                        ts
+                                                    );
+                                                    rr_reply(
+                                                        &mut swarm,
+                                                        &mut channel,
+                                                        onion_reply,
+                                                        V1Packet::Ack,
+                                                    );
                                                 } else {
                                                 // Входящий Hello Request: всегда responder.
                                                 // Не flush'аем pending — initiator ещё без сессии,
@@ -7853,6 +8150,10 @@ pub async fn run_chat_network(
                                                 }
                                                 pending_handshakes.remove(&peer);
                                                 handshake_started.remove(&peer);
+                                                session_unacked_retries.remove(&peer);
+                                                if ts > 0 {
+                                                    last_hello_ts.insert(peer, ts);
+                                                }
 
                                                 let remote_static_pub = crypto::PublicKey::from(public_key);
                                                 remember_peer_prekey(
@@ -7954,6 +8255,9 @@ pub async fn run_chat_network(
                                             if let Some(session) = sessions.get_mut(&peer) {
                                                 match session.decrypt_payload(&header, &ciphertext) {
                                                     Ok(plaintext) => {
+                                                        last_peer_decrypted_at
+                                                            .insert(peer, Instant::now());
+                                                        session_unacked_retries.remove(&peer);
                                                         if let Some(ctrl) =
                                                             file_transfer::try_decode_e2ee_file_ctrl(
                                                                 &plaintext,
@@ -8692,6 +8996,10 @@ pub async fn run_chat_network(
                                                 );
                                                 entry.handoff.note_fail();
                                             }
+                                            pump_mailbox_stores(
+                                                &mut swarm,
+                                                &mut outbound_mailbox_stores,
+                                            );
                                         }
                                     }
                                     match response {
@@ -8734,6 +9042,14 @@ pub async fn run_chat_network(
                                                     envelopes.push(env);
                                                 }
                                             }
+                                            if !envelopes.is_empty() {
+                                                debug!(
+                                                    "[{}] 📬 QueueDeliver от {}: {} конверт(ов)",
+                                                    now,
+                                                    &peer.to_string()[..8.min(peer.to_string().len())],
+                                                    envelopes.len()
+                                                );
+                                            }
                                             if let Some(queue_id) = queue_id {
                                                 if !envelopes.is_empty() {
                                                     note_queue_delivery(
@@ -8743,6 +9059,25 @@ pub async fn run_chat_network(
                                                         envelopes.len() as u32,
                                                         crate::offline_mail::prekey_unix_now(),
                                                     );
+                                                }
+                                                // Непустой батч — сразу запрашиваем следующую пачку
+                                                // (строго 1 in-flight на пару (peer, queue_id)), чтобы
+                                                // очередь с файлом не сливалась по 8 конвертов в секунду.
+                                                if !blobs.is_empty()
+                                                    && swarm.is_connected(&peer)
+                                                    && !pending_queue_challenges
+                                                        .values()
+                                                        .any(|(d, q)| *d == peer && *q == queue_id)
+                                                {
+                                                    let rid = rr_send(
+                                                        &mut swarm,
+                                                        &peer,
+                                                        V1Packet::QueueChallengeRequest {
+                                                            queue_id,
+                                                        },
+                                                    );
+                                                    pending_queue_challenges
+                                                        .insert(rid, (peer, queue_id));
                                                 }
                                             }
                                             if !envelopes.is_empty() {
@@ -8895,6 +9230,10 @@ pub async fn run_chat_network(
                                                         .insert(entry.dest);
                                                     entry.handoff.note_store_ack(&outer_id);
                                                 }
+                                                pump_mailbox_stores(
+                                                    &mut swarm,
+                                                    &mut outbound_mailbox_stores,
+                                                );
                                                 // Ящик принял конверт — это НЕ доставка
                                                 // собеседнику. ✓ только с live Encrypted Ack,
                                                 // иначе pending_sends снимается, а пир online
@@ -8948,6 +9287,9 @@ pub async fn run_chat_network(
                                                 outbound_msg_requests.remove(&request_id)
                                             {
                                                 msg_outfail_retries.remove(&message_id);
+                                                session_unacked_retries.remove(&delivered_peer);
+                                                last_peer_decrypted_at
+                                                    .insert(delivered_peer, Instant::now());
                                                 debug!(
                                                     "[{}] ✅ RR: Доставка подтверждена пиром {} msg {}",
                                                     now,
@@ -9447,6 +9789,10 @@ pub async fn run_chat_network(
                                                         peer,
                                                         session,
                                                     );
+                                                    session_unacked_retries.remove(&peer);
+                                                    if ts > 0 {
+                                                        last_hello_ts.insert(peer, ts);
+                                                    }
                                                     debug!(
                                                         "[{}] 🤝 E2EE: Сессия (ответ Hello) создана с {}{}",
                                                         now,
@@ -10028,6 +10374,7 @@ pub async fn run_chat_network(
                                         let still = outbound_mailbox_stores
                                             .values()
                                             .any(|e| Arc::ptr_eq(&e.handoff, &handoff))
+                                            || pending_store_has_handoff(&handoff)
                                             || pending_relay_gates
                                                 .values()
                                                 .any(|g| Arc::ptr_eq(g, &handoff))
@@ -10037,6 +10384,7 @@ pub async fn run_chat_network(
                                         }
                                     }
                                 }
+                                pump_mailbox_stores(&mut swarm, &mut outbound_mailbox_stores);
                             } else if !onion_control {
                                 match error {
                                     libp2p::request_response::OutboundFailure::DialFailure => {
@@ -10202,6 +10550,7 @@ pub async fn run_chat_network(
                                     bootstrap_ep_mark_live(address, true);
                                     if peer_id != local_peer_id {
                                         bootstrap_peer_ids.insert(peer_id);
+                                        configured_bootstrap_ids.insert(peer_id);
                                         queue_store_clear_for_dest(peer_id);
                                         fetch_mailbox_after = Some(Instant::now());
                                         republish_local_prekeys(
@@ -10540,6 +10889,7 @@ pub async fn run_chat_network(
                             let drop_bootstrap_session = bootstrap_peer_ids.contains(&peer_id)
                                 && !connected_point_is_circuit(endpoint);
                             if drop_bootstrap_session {
+                                pending_store_fail_for_dest(peer_id, &outbound_mailbox_stores);
                                 let hop_was_up = relay_circuit_reserved.remove(&peer_id);
                                 let _ = relay_hop_pending.remove(&peer_id);
                                 relay_listen_attempt_at.remove(&peer_id);
@@ -12019,6 +12369,99 @@ mod mailbox_onion_path_tests {
         assert_eq!(small_batches[0].len(), 16);
         assert_eq!(small_batches[1].len(), 16);
         assert_eq!(small_batches[2].len(), 3);
+    }
+
+    #[test]
+    fn stale_responder_hello_reply_without_pending_is_ignored() {
+        assert!(should_ignore_incoming_hello_as_stale_reply(false, true));
+        assert!(!should_ignore_incoming_hello_as_stale_reply(true, true));
+        assert!(!should_ignore_incoming_hello_as_stale_reply(false, false));
+        assert!(!should_ignore_incoming_hello_as_stale_reply(true, false));
+    }
+
+    #[test]
+    fn incoming_hello_rejects_older_timestamp() {
+        assert!(!incoming_hello_is_older_ts(None, 100));
+        assert!(!incoming_hello_is_older_ts(Some(100), 100));
+        assert!(!incoming_hello_is_older_ts(Some(100), 101));
+        assert!(incoming_hello_is_older_ts(Some(100), 99));
+        assert!(!incoming_hello_is_older_ts(Some(100), 0));
+    }
+
+    #[test]
+    fn stale_e2ee_session_resets_after_unacked_retries_without_decrypt() {
+        assert!(!should_reset_stale_e2ee_session(
+            Duration::from_secs(2),
+            None,
+            3,
+            None,
+        ));
+        assert!(!should_reset_stale_e2ee_session(
+            Duration::from_secs(10),
+            None,
+            1,
+            None,
+        ));
+        assert!(!should_reset_stale_e2ee_session(
+            Duration::from_secs(10),
+            Some(Duration::from_secs(2)),
+            3,
+            None,
+        ));
+        assert!(!should_reset_stale_e2ee_session(
+            Duration::from_secs(10),
+            Some(Duration::from_secs(10)),
+            3,
+            Some(Duration::from_secs(5)),
+        ));
+        assert!(should_reset_stale_e2ee_session(
+            Duration::from_secs(5),
+            None,
+            2,
+            None,
+        ));
+        assert!(should_reset_stale_e2ee_session(
+            Duration::from_secs(20),
+            Some(Duration::from_secs(15)),
+            2,
+            Some(Duration::from_secs(15)),
+        ));
+    }
+
+    #[test]
+    fn offline_outbox_prioritizes_text_ahead_of_file_chunks() {
+        let recipient = Keypair::generate_ed25519().public().to_peer_id();
+        let mut items = vec![
+            OfflineOutboxItem {
+                recipient,
+                message_id: "fchunk:aa:0".into(),
+                kind: crate::offline_mail::OFFLINE_FILE_CHUNK_KIND.into(),
+                payload: vec![1],
+            },
+            OfflineOutboxItem {
+                recipient,
+                message_id: "vchunk:bb:0".into(),
+                kind: crate::offline_mail::OFFLINE_VOICE_CHUNK_KIND.into(),
+                payload: vec![2],
+            },
+            OfflineOutboxItem {
+                recipient,
+                message_id: "msg-1".into(),
+                kind: "dm".into(),
+                payload: vec![3],
+            },
+            OfflineOutboxItem {
+                recipient,
+                message_id: "gsync:1".into(),
+                kind: "group_sync".into(),
+                payload: vec![4],
+            },
+        ];
+        prioritize_offline_outbox_items(&mut items);
+        assert_eq!(items[0].message_id, "msg-1");
+        assert_eq!(items[1].message_id, "gsync:1");
+        assert_eq!(items[2].message_id, "fchunk:aa:0");
+        assert_eq!(items[3].message_id, "vchunk:bb:0");
     }
 }
 
