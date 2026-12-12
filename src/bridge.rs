@@ -1989,7 +1989,9 @@ impl Inner {
             }
 
             if !p.dht_kicked && now.duration_since(p.last_send_at) >= RESEND_GRACE {
-                search_cmds.push(p.peer);
+                if !search_cmds.contains(&p.peer) {
+                    search_cmds.push(p.peer);
+                }
                 p.dht_kicked = true;
                 p.dht_kicked_at = Some(now);
             }
@@ -4055,6 +4057,7 @@ impl VoidRuntime {
                     }
                     g.schedule_offline_publish();
                     // Restore live-retry queue from durable outbox.
+                    let mut routed_on_boot: HashSet<PeerId> = HashSet::new();
                     for entry in g.outbox_entries.clone() {
                         match entry {
                             OutboxEntry::DirectMessage {
@@ -4064,7 +4067,9 @@ impl VoidRuntime {
                             } => {
                                 if let Ok(pid) = peer.parse::<PeerId>() {
                                     g.push_pending_send(pid, text, message_id);
-                                    g.ensure_peer_routed(pid);
+                                    if routed_on_boot.insert(pid) {
+                                        g.ensure_peer_routed(pid);
+                                    }
                                 }
                             }
                             OutboxEntry::GroupSync {
@@ -4079,7 +4084,9 @@ impl VoidRuntime {
                                     continue;
                                 }
                                 if let Ok(pid) = recipient.parse::<PeerId>() {
-                                    g.ensure_peer_routed(pid);
+                                    if routed_on_boot.insert(pid) {
+                                        g.ensure_peer_routed(pid);
+                                    }
                                     if let Some(tx) = &g.command_tx {
                                         let _ = tx.try_send(UICommand::SendGroupSync {
                                             group_id: group_id.clone(),
@@ -4096,7 +4103,8 @@ impl VoidRuntime {
                             OutboxEntry::GroupMessage { members, .. } => {
                                 for m in members {
                                     if let Ok(pid) = m.parse::<PeerId>() {
-                                        if g.local_peer_id != Some(pid) {
+                                        if g.local_peer_id != Some(pid) && routed_on_boot.insert(pid)
+                                        {
                                             g.ensure_peer_routed(pid);
                                         }
                                     }

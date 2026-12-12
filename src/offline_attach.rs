@@ -1,6 +1,8 @@
 //! Куски офлайн-файла: чтение, резка, сборка. Голос использует тот же рез.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use libp2p::PeerId;
 
@@ -20,6 +22,14 @@ pub(crate) fn blake_hex(data: &[u8]) -> String {
         .collect()
 }
 
+fn offline_file_cache() -> std::sync::MutexGuard<'static, HashMap<(String, String, u64, u128), Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String, u64, u128), Vec<u8>>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Байты, которые уйдут в конверт. Кэш `*.vfc` читается только с ключом.
 /// `None` — файла нет или он больше офлайн-потолка.
 pub(crate) fn load_offline_file(
@@ -28,6 +38,20 @@ pub(crate) fn load_offline_file(
     cache_key: Option<&[u8; 32]>,
 ) -> Option<Vec<u8>> {
     let p = std::path::Path::new(path);
+    let cache_id = std::fs::metadata(p).ok().map(|m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        (path.to_string(), filename.to_string(), m.len(), mtime)
+    });
+    if let Some(ref k) = cache_id {
+        if let Some(hit) = offline_file_cache().get(k) {
+            return Some(hit.clone());
+        }
+    }
     let raw = if file_transfer::is_under_file_cache(p) {
         let key = cache_key?;
         file_transfer::read_cache_plain(p, key).ok()?
@@ -44,6 +68,13 @@ pub(crate) fn load_offline_file(
     if wire.len() as u64 > OFFLINE_FILE_MAX_BYTES {
         None
     } else {
+        if let Some(k) = cache_id {
+            let mut g = offline_file_cache();
+            if g.len() >= 16 {
+                g.clear();
+            }
+            g.insert(k, wire.clone());
+        }
         Some(wire)
     }
 }
