@@ -848,7 +848,13 @@ fn ingest_onion_hints(
         }
         bootstrap_peer_ids.insert(pid);
         for s in &hint.addrs {
-            if let Ok(ma) = s.parse::<Multiaddr>() {
+            if let Ok(mut ma) = s.parse::<Multiaddr>() {
+                if is_junk_addr(&ma) || is_circuit_addr(&ma) {
+                    continue;
+                }
+                if peer_id_from_multiaddr(&ma).is_none() {
+                    ma.push(libp2p::multiaddr::Protocol::P2p(pid));
+                }
                 extra_addrs.push(ma);
             }
         }
@@ -7285,6 +7291,10 @@ pub async fn run_chat_network(
                                                 addrs.iter().map(|s| s.as_str()).collect();
                                             let gossip_trusted =
                                                 configured_bootstrap_ids.contains(&peer);
+                                            let before_bootstraps: HashSet<String> = void_bootstraps
+                                                .iter()
+                                                .map(|a| a.to_string())
+                                                .collect();
                                             let hint_added = if gossip_trusted {
                                                 ingest_onion_hints(
                                                     &hints,
@@ -7306,54 +7316,62 @@ pub async fn run_chat_network(
                                                 }
                                                 0
                                             };
-                                            if hint_added > 0 {
+                                            if gossip_trusted {
+                                                if let Some(valid) =
+                                                    validate_bootstrap_gossip_addrs(&addrs)
+                                                {
+                                                    let parsed: Vec<Multiaddr> = valid
+                                                        .iter()
+                                                        .filter_map(|s| s.parse().ok())
+                                                        .collect();
+                                                    let _ = merge_bootstraps_into_swarm(
+                                                        &mut swarm,
+                                                        &mut void_bootstraps,
+                                                        &mut bootstrap_peer_ids,
+                                                        &parsed,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            let newly_learned: Vec<String> = void_bootstraps
+                                                .iter()
+                                                .map(|a| a.to_string())
+                                                .filter(|s| !before_bootstraps.contains(s))
+                                                .collect();
+                                            if hint_added > 0 || !newly_learned.is_empty() {
                                                 onion_rt_set_keys(
                                                     onion_keys.clone(),
                                                     bootstrap_peer_ids.clone(),
                                                     local_peer_id,
                                                 );
+                                                onion_rt_set_hop_addrs(bootstrap_addrs_by_peer(
+                                                    &void_bootstraps,
+                                                ));
                                                 dial_missing_bootstraps(
                                                     &mut swarm,
                                                     &bootstrap_peer_ids,
                                                     &void_bootstraps,
                                                 );
                                             }
-                                            if gossip_trusted {
-                                            if let Some(valid) =
-                                                validate_bootstrap_gossip_addrs(&addrs)
-                                            {
-                                                let parsed: Vec<Multiaddr> = valid
-                                                    .iter()
-                                                    .filter_map(|s| s.parse().ok())
-                                                    .collect();
-                                                let added = merge_bootstraps_into_swarm(
+                                            if !newly_learned.is_empty() {
+                                                fanout_bootstrap_gossip(
                                                     &mut swarm,
-                                                    &mut void_bootstraps,
-                                                    &mut bootstrap_peer_ids,
-                                                    &parsed,
-                                                    false,
+                                                    local_peer_id,
+                                                    &bootstrap_peer_ids,
+                                                    newly_learned.clone(),
+                                                    collect_onion_hints(
+                                                        &onion_keys,
+                                                        &onion_key_sigs,
+                                                        &void_bootstraps,
+                                                        &onion_descs,
+                                                    ),
+                                                    Some(peer),
                                                 );
-                                                if added > 0 {
-                                                    fanout_bootstrap_gossip(
-                                                        &mut swarm,
-                                                        local_peer_id,
-                                                        &bootstrap_peer_ids,
-                                                        valid.clone(),
-                                                        collect_onion_hints(
-                                                            &onion_keys,
-                                                            &onion_key_sigs,
-                                                            &void_bootstraps,
-                                                            &onion_descs,
-                                                        ),
-                                                        Some(peer),
-                                                    );
-                                                    let _ = event_tx
-                                                        .send(NetworkEvent::BootstrapsLearned(
-                                                            valid,
-                                                        ))
-                                                        .await;
-                                                }
-                                            }
+                                                let _ = event_tx
+                                                    .send(NetworkEvent::BootstrapsLearned(
+                                                        newly_learned,
+                                                    ))
+                                                    .await;
                                             }
                                             let our_extra: Vec<String> = void_bootstraps
                                                 .iter()
@@ -10131,11 +10149,15 @@ pub async fn run_chat_network(
                                         }
                                         bootstrap_peer_ids =
                                             bootstrap_peer_ids_from(&void_bootstraps);
+                                        configured_bootstrap_ids.insert(peer_id);
                                         onion_rt_set_keys(
                                             onion_keys.clone(),
                                             bootstrap_peer_ids.clone(),
                                             local_peer_id,
                                         );
+                                        onion_rt_set_hop_addrs(bootstrap_addrs_by_peer(
+                                            &void_bootstraps,
+                                        ));
                                         let _ = event_tx
                                             .send(NetworkEvent::BootstrapSession {
                                                 peer: peer_id,
@@ -10334,6 +10356,9 @@ pub async fn run_chat_network(
                                     if peer_id_from_multiaddr(&addr).is_none() {
                                         addr.push(libp2p::multiaddr::Protocol::P2p(peer_id));
                                     }
+                                    if peer_id != local_peer_id {
+                                        configured_bootstrap_ids.insert(peer_id);
+                                    }
                                     if peer_id != local_peer_id && !void_bootstraps.contains(&addr) {
                                         void_bootstraps.push(addr.clone());
                                         bootstrap_peer_ids = bootstrap_peer_ids_from(&void_bootstraps);
@@ -10342,6 +10367,9 @@ pub async fn run_chat_network(
                                             bootstrap_peer_ids.clone(),
                                             local_peer_id,
                                         );
+                                        onion_rt_set_hop_addrs(bootstrap_addrs_by_peer(
+                                            &void_bootstraps,
+                                        ));
                                         let learned = vec![addr.to_string()];
                                         fanout_bootstrap_gossip(
                                             &mut swarm,

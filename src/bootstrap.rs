@@ -26,7 +26,7 @@ pub(crate) fn peer_id_from_multiaddr(ma: &Multiaddr) -> Option<PeerId> {
     })
 }
 const BUILTIN_VOID_BOOTSTRAP: &[&str] = &[
-    "/ip4/147.78.64.22/tcp/4001/p2p/12D3KooWCAH8ykDMThNRRVLAM6LnuVrJeoZrQADzHC2x6ddhZxyG",
+    "/ip4/147.78.64.22/tcp/4001/p2p/12D3KooWBPLbLPKy3s6u4b1WEfxz1qzHNWKfRAYPP5siQoEcEaMr",
 ];
 
 /// Публичный URL со списком seed (как `void-bootstrap.txt`: одна multiaddr на строку, `#` — комментарий).
@@ -739,7 +739,7 @@ mod tests {
             .expect("builtin node")
             .to_string();
         assert!(
-            node.contains("12D3KooWCAH8ykDMThNRRVLAM6LnuVrJeoZrQADzHC2x6ddhZxyG"),
+            node.contains("12D3KooWBPLbLPKy3s6u4b1WEfxz1qzHNWKfRAYPP5siQoEcEaMr"),
             "{node}"
         );
         assert!(!node.contains(&junk.to_string()), "{node}");
