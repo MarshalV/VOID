@@ -107,26 +107,43 @@ enum MailboxOnionWait {
     Store {
         handoff: Arc<ActiveHandoff>,
         message_id: String,
+        dest: PeerId,
+        recipient: PeerId,
     },
-    // Прямой TCP до ноды. Вариант остаётся для ответа, пришедшего onion-ом.
-    #[allow(dead_code)]
     Challenge {
         dest: PeerId,
     },
-    Query,
+    Query {
+        dest: PeerId,
+    },
 }
 
+const MAILBOX_ONION_WAIT_TTL: Duration = Duration::from_secs(45);
+const MAILBOX_ONION_QUERY_COOLDOWN: Duration = Duration::from_secs(3);
+
 struct MailboxOnionMaps {
-    by_token: HashMap<[u8; 16], MailboxOnionWait>,
+    by_token: HashMap<[u8; 16], (MailboxOnionWait, Instant)>,
     by_rr: HashMap<libp2p::request_response::OutboundRequestId, [u8; 16]>,
+    last_onion_query: HashMap<PeerId, Instant>,
+}
+
+impl MailboxOnionMaps {
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        self.by_token
+            .retain(|_, (_, at)| now.duration_since(*at) < MAILBOX_ONION_WAIT_TTL);
+        let live: HashSet<[u8; 16]> = self.by_token.keys().copied().collect();
+        self.by_rr.retain(|_, tok| live.contains(tok));
+    }
 }
 
 fn mailbox_onion_maps() -> std::sync::MutexGuard<'static, MailboxOnionMaps> {
     static MAPS: OnceLock<Mutex<MailboxOnionMaps>> = OnceLock::new();
     if MAPS.get().is_none() {
         let _ = MAPS.set(Mutex::new(MailboxOnionMaps {
-            by_token: HashMap::with_capacity(8),
-            by_rr: HashMap::with_capacity(8),
+            by_token: HashMap::with_capacity(16),
+            by_rr: HashMap::with_capacity(16),
+            last_onion_query: HashMap::with_capacity(8),
         }));
     }
     MAPS.get()
@@ -148,12 +165,14 @@ fn mailbox_onion_forget_rr(id: &libp2p::request_response::OutboundRequestId) {
 }
 
 fn mailbox_onion_insert(token: [u8; 16], wait: MailboxOnionWait) {
-    mailbox_onion_maps().by_token.insert(token, wait);
+    let mut g = mailbox_onion_maps();
+    g.sweep();
+    g.by_token.insert(token, (wait, Instant::now()));
 }
 
 fn mailbox_onion_take_token(token: &[u8; 16]) -> Option<MailboxOnionWait> {
     let mut g = mailbox_onion_maps();
-    let wait = g.by_token.remove(token)?;
+    let (wait, _) = g.by_token.remove(token)?;
     g.by_rr.retain(|_, saved| saved != token);
     Some(wait)
 }
@@ -163,13 +182,52 @@ fn mailbox_onion_take_rr(
 ) -> Option<MailboxOnionWait> {
     let mut g = mailbox_onion_maps();
     let token = g.by_rr.remove(id)?;
-    g.by_token.remove(&token)
+    g.by_token.remove(&token).map(|(wait, _)| wait)
 }
 
 fn mailbox_onion_has_handoff(handoff: &Arc<ActiveHandoff>) -> bool {
-    mailbox_onion_maps().by_token.values().any(|wait| {
+    let mut g = mailbox_onion_maps();
+    g.sweep();
+    g.by_token.values().any(|(wait, _)| {
         matches!(wait, MailboxOnionWait::Store { handoff: saved, .. } if Arc::ptr_eq(saved, handoff))
     })
+}
+
+fn mailbox_onion_inflight_stores(dest: PeerId) -> usize {
+    let mut g = mailbox_onion_maps();
+    g.sweep();
+    g.by_token
+        .values()
+        .filter(|(wait, _)| matches!(wait, MailboxOnionWait::Store { dest: d, .. } if *d == dest))
+        .count()
+}
+
+fn mailbox_onion_can_query(dest: PeerId) -> bool {
+    let mut g = mailbox_onion_maps();
+    g.sweep();
+    if g.last_onion_query
+        .get(&dest)
+        .is_some_and(|t| t.elapsed() < MAILBOX_ONION_QUERY_COOLDOWN)
+    {
+        return false;
+    }
+    let already_pending = g.by_token.values().any(|(wait, _)| match wait {
+        MailboxOnionWait::Challenge { dest: d } | MailboxOnionWait::Query { dest: d } => {
+            *d == dest
+        }
+        _ => false,
+    });
+    !already_pending
+}
+
+fn mailbox_onion_mark_queried(dest: PeerId) {
+    mailbox_onion_maps()
+        .last_onion_query
+        .insert(dest, Instant::now());
+}
+
+fn mailbox_onion_reset_query_cooldown(dest: PeerId) {
+    mailbox_onion_maps().last_onion_query.remove(&dest);
 }
 
 fn onion_rt_set_keys(keys: HashMap<PeerId, [u8; 32]>, bootstraps: HashSet<PeerId>, local: PeerId) {
@@ -372,6 +430,25 @@ fn onion_rt_mailbox_hops(
         return None;
     }
     Some((hops, rt.local))
+}
+
+/// Known bootstrap nodes that are NOT directly connected, reachable via 2+ hop mailbox onion.
+fn onion_rt_mailbox_targets(
+    connected: &HashSet<PeerId>,
+    extra_bootstraps: &HashSet<PeerId>,
+    local: PeerId,
+) -> Vec<PeerId> {
+    let mut candidates: HashSet<PeerId> = extra_bootstraps.clone();
+    if let Ok(g) = ONION_RT.lock() {
+        if let Some(rt) = g.as_ref() {
+            candidates.extend(rt.bootstraps.iter().copied());
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|pid| *pid != local && !connected.contains(pid))
+        .filter(|pid| onion_rt_mailbox_hops(*pid, connected.iter().copied()).is_some())
+        .collect()
 }
 
 fn bootstrap_addrs_by_peer(void_bootstraps: &[Multiaddr]) -> HashMap<PeerId, Vec<Multiaddr>> {
@@ -2885,6 +2962,9 @@ fn fanout_relay_mail(
 
 /// Разослать офлайн-почту bootstrap-нодам. Если нода ещё не connected —
 /// dial + очередь (раньше был dial-and-forget → mail терялся при выходе).
+const MAX_INFLIGHT_MAILBOX_STORES_PER_DEST: usize = 8;
+const ONION_MAILBOX_MAX_JSON_BYTES: usize = 58 * 1024;
+
 fn track_mailbox_rr(
     rid: libp2p::request_response::OutboundRequestId,
     store_track: &mut MailboxStoreTrack,
@@ -2901,6 +2981,8 @@ fn track_mailbox_rr(
                 MailboxOnionWait::Store {
                     handoff: h.clone(),
                     message_id,
+                    dest,
+                    recipient,
                 },
             );
         }
@@ -2920,7 +3002,15 @@ fn track_mailbox_rr(
     }
 }
 
+fn envelope_fits_mailbox_onion(packet: &V1Packet) -> bool {
+    serde_json::to_vec(packet)
+        .map(|v| v.len() <= ONION_MAILBOX_MAX_JSON_BYTES)
+        .unwrap_or(false)
+}
+
 /// Один конверт — один RR. Если до ящика есть onion entry, кадр уходит туда, не на сам ящик.
+/// Ограничиваем число одновременных отправок на одну ноду (`MAX_INFLIGHT_MAILBOX_STORES_PER_DEST`),
+/// чтобы большой outbox не забивал yamux (`TooManyStreams`).
 fn dispatch_mailbox_stores(
     swarm: &mut libp2p::Swarm<ChatBehaviour>,
     dest: PeerId,
@@ -2939,6 +3029,8 @@ fn dispatch_mailbox_stores(
     let ready = onion_rt_mailbox_hops(dest, swarm.connected_peers().copied()).is_some();
     let connected = swarm.is_connected(&dest);
     let now = crate::offline_mail::prekey_unix_now();
+    let mut in_flight = store_track.values().filter(|e| e.dest == dest).count()
+        + mailbox_onion_inflight_stores(dest);
     // Бит очереди уже обменян грантом. Если нода знает очередь — пишем в очередь;
     // если нода недавно отвергла QueueStore (например после рестарта/смены ноды, пока
     // получатель офлайн) — идём сразу в OfflineMailboxStore.
@@ -2946,6 +3038,10 @@ fn dispatch_mailbox_stores(
     let queue_only = queue_grant_live(active_grant, now);
     let mut queued = Vec::new();
     for env in envelopes {
+        if in_flight >= MAX_INFLIGHT_MAILBOX_STORES_PER_DEST {
+            queued.push(env.clone());
+            continue;
+        }
         let packet = peer_mailbox_packet(&recip, env);
         if connected {
             if let Some(g) = active_grant {
@@ -2961,6 +3057,7 @@ fn dispatch_mailbox_stores(
                             dest,
                             Some((g.queue_id, env.clone())),
                         );
+                        in_flight += 1;
                         continue;
                     }
                 }
@@ -2983,9 +3080,10 @@ fn dispatch_mailbox_stores(
                 dest,
                 None,
             );
+            in_flight += 1;
             continue;
         }
-        if ready {
+        if ready && envelope_fits_mailbox_onion(&packet) {
             if let Some(rid) = send_v1_to_peer(swarm, dest, packet.clone()) {
                 track_mailbox_rr(
                     rid,
@@ -2996,6 +3094,7 @@ fn dispatch_mailbox_stores(
                     dest,
                     None,
                 );
+                in_flight += 1;
                 continue;
             }
         }
@@ -3255,6 +3354,29 @@ fn query_relay_mailbox(
             let rid = rr_send(swarm, &peer, packet.clone());
             pending_direct_queries.insert(rid, peer);
             sent = true;
+        }
+    }
+    // Неподключённые напрямую bootstrap-ноды (например, вторая нода из gossip)
+    // опрашиваем по onion: MailboxChallengeRequest → подпись → OfflineMailboxQuery.
+    let connected_set: HashSet<PeerId> = swarm.connected_peers().copied().collect();
+    for dest in onion_rt_mailbox_targets(&connected_set, bootstrap_peer_ids, local_peer_id) {
+        if !mailbox_onion_can_query(dest) {
+            continue;
+        }
+        let req = V1Packet::MailboxChallengeRequest {
+            recipient: local_peer_id.to_string(),
+        };
+        if let Some(rid) = send_v1_to_peer(swarm, dest, req) {
+            if let Some(token) = mailbox_onion_rr_token(&rid) {
+                mailbox_onion_insert(token, MailboxOnionWait::Challenge { dest });
+                mailbox_onion_mark_queried(dest);
+                let short = dest.to_string();
+                debug!(
+                    "[mailbox] 🧅 MailboxChallengeRequest → {}",
+                    &short[..8.min(short.len())]
+                );
+                sent = true;
+            }
         }
     }
     // Ящик может лежать и на соседе: отправитель всегда кладёт копию в свой
@@ -3627,6 +3749,11 @@ fn send_v1_to_peer(
 enum MailboxOnionIn {
     NotMailbox,
     Handled,
+    StoreAck {
+        dest: PeerId,
+        recipient: PeerId,
+        message_id: String,
+    },
     Deliver(Vec<OfflineEnvelope>),
 }
 
@@ -3643,9 +3770,21 @@ fn settle_mailbox_onion_plain(
         return MailboxOnionIn::Handled;
     };
     match (wait, packet) {
-        (MailboxOnionWait::Store { handoff, message_id }, V1Packet::Ack) => {
+        (
+            MailboxOnionWait::Store {
+                handoff,
+                message_id,
+                dest,
+                recipient,
+            },
+            V1Packet::Ack,
+        ) => {
             handoff.note_store_ack(&message_id);
-            MailboxOnionIn::Handled
+            MailboxOnionIn::StoreAck {
+                dest,
+                recipient,
+                message_id,
+            }
         }
         (MailboxOnionWait::Store { handoff, .. }, _) => {
             handoff.note_fail();
@@ -3664,16 +3803,19 @@ fn settle_mailbox_onion_plain(
                 };
                 if let Some(rid) = send_v1_to_peer(swarm, dest, query) {
                     if let Some(token) = mailbox_onion_rr_token(&rid) {
-                        mailbox_onion_insert(token, MailboxOnionWait::Query);
+                        mailbox_onion_insert(token, MailboxOnionWait::Query { dest });
                     }
                 }
             }
             MailboxOnionIn::Handled
         }
         (
-            MailboxOnionWait::Query,
+            MailboxOnionWait::Query { dest },
             V1Packet::OfflineMailboxDeliver { envelopes },
-        ) if !envelopes.is_empty() => MailboxOnionIn::Deliver(envelopes),
+        ) if !envelopes.is_empty() => {
+            mailbox_onion_reset_query_cooldown(dest);
+            MailboxOnionIn::Deliver(envelopes)
+        }
         _ => MailboxOnionIn::Handled,
     }
 }
@@ -5076,6 +5218,30 @@ pub async fn run_chat_network(
                                 let gap = Duration::from_secs(4);
                                 fetch_mailbox_after = Some(Instant::now() + gap);
                             }
+                        }
+                    }
+                    // Постепенная доотправка throttled pending_relay (чтобы не ловить TooManyStreams).
+                    for pid in pending_relay.relay_peer_ids() {
+                        let in_flight = outbound_mailbox_stores
+                            .values()
+                            .filter(|e| e.dest == pid)
+                            .count()
+                            + mailbox_onion_inflight_stores(pid);
+                        if in_flight >= MAX_INFLIGHT_MAILBOX_STORES_PER_DEST {
+                            continue;
+                        }
+                        let can_send = swarm.is_connected(&pid)
+                            || onion_rt_mailbox_hops(pid, swarm.connected_peers().copied())
+                                .is_some();
+                        if can_send {
+                            flush_pending_relay_for_peer(
+                                &mut swarm,
+                                &mut pending_relay,
+                                &mut pending_relay_gates,
+                                &mut outbound_mailbox_stores,
+                                pid,
+                                &write_grants,
+                            );
                         }
                     }
                 }
@@ -7230,7 +7396,36 @@ pub async fn run_chat_network(
                                                             local_peer_id,
                                                             plain,
                                                         ) {
+                                                            MailboxOnionIn::StoreAck {
+                                                                dest,
+                                                                recipient,
+                                                                message_id,
+                                                            } => {
+                                                                debug!(
+                                                                    "[{}] ✅ 🧅 OfflineMailboxStore Ack {}",
+                                                                    now,
+                                                                    &message_id[..8.min(message_id.len())]
+                                                                );
+                                                                let item_id = resolve_outer_item_id(&message_id);
+                                                                stored_mail_ids
+                                                                    .entry((recipient, item_id))
+                                                                    .or_default()
+                                                                    .insert(dest);
+                                                                flush_pending_relay_for_peer(
+                                                                    &mut swarm,
+                                                                    &mut pending_relay,
+                                                                    &mut pending_relay_gates,
+                                                                    &mut outbound_mailbox_stores,
+                                                                    dest,
+                                                                    &write_grants,
+                                                                );
+                                                            }
                                                             MailboxOnionIn::Deliver(envelopes) => {
+                                                                debug!(
+                                                                    "[{}] 📬 🧅 OfflineMailboxDeliver: {} конверт(ов)",
+                                                                    now,
+                                                                    envelopes.len()
+                                                                );
                                                                 let _ = event_tx
                                                                     .send(NetworkEvent::OfflineMailbox(
                                                                         envelopes,
@@ -8848,6 +9043,14 @@ pub async fn run_chat_network(
                                                     .or_default()
                                                     .insert(entry.dest);
                                                 entry.handoff.note_store_ack(&entry.outer_id);
+                                                flush_pending_relay_for_peer(
+                                                    &mut swarm,
+                                                    &mut pending_relay,
+                                                    &mut pending_relay_gates,
+                                                    &mut outbound_mailbox_stores,
+                                                    entry.dest,
+                                                    &write_grants,
+                                                );
                                                 // Ящик принял конверт — это НЕ доставка
                                                 // собеседнику. ✓ только с live Encrypted Ack,
                                                 // иначе pending_sends снимается, а пир online
@@ -9740,15 +9943,18 @@ pub async fn run_chat_network(
                             let mut onion_control = false;
                             let mail_store = outbound_mailbox_stores.remove(&request_id).or_else(|| {
                                 match onion_hit {
-                                    Some(MailboxOnionWait::Store { handoff, message_id }) => {
-                                        Some(MailboxStoreEntry {
-                                            handoff,
-                                            recipient: local_peer_id,
-                                            outer_id: message_id,
-                                            dest: peer,
-                                            queue_fallback: None,
-                                        })
-                                    }
+                                    Some(MailboxOnionWait::Store {
+                                        handoff,
+                                        message_id,
+                                        dest,
+                                        recipient,
+                                    }) => Some(MailboxStoreEntry {
+                                        handoff,
+                                        recipient,
+                                        outer_id: message_id,
+                                        dest,
+                                        queue_fallback: None,
+                                    }),
                                     Some(_) => {
                                         onion_control = true;
                                         None
