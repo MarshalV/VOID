@@ -1109,7 +1109,9 @@ fn dial_bootstrap_direct(
     peer_id: PeerId,
     addrs: Vec<Multiaddr>,
 ) {
-    let _ = peer_id;
+    if peer_id != *swarm.local_peer_id() && swarm.is_connected(&peer_id) {
+        return;
+    }
     bootstrap_ep_expire_stale();
     let Some(ma) = addrs.iter().find_map(bootstrap_tcp_dial_addr) else {
         return;
@@ -1118,18 +1120,12 @@ fn dial_bootstrap_direct(
         return;
     }
     let key = addr_endpoint_key(&ma);
-    let known = is_void_bootstrap_host(&ma);
     {
         let mut g = bootstrap_ep_gate();
-        // Контакт в LAN не должен блокировать набор ноды. Пропускаем только
-        // этот же host:port, если он уже живой или в полёте.
+        // Пропускаем этот же host:port, если он уже живой или в полёте.
+        // Другие ноды (2-я, 3-я для onion) НЕ блокируем, пока жива 147.78.64.22.
         if g.live.contains(&key) || g.inflight.contains(&key) {
             return;
-        }
-        if !known {
-            if g.live.iter().any(|k| k.starts_with("147.78.64.22/")) {
-                return;
-            }
         }
         if g.cooldown_until
             .get(&key)
@@ -5074,7 +5070,10 @@ pub async fn run_chat_network(
                                     &prev_queues,
                                     &mut pending_queue_challenges,
                                 );
-                                let gap = Duration::from_secs(1);
+                                // При пустом ящике опрашиваем раз в 4 с, чтобы не забивать
+                                // yamux-стримы на канале relay-circuit; при доставке батча
+                                // обработчик сам ставит быстрый добор через 500 мс.
+                                let gap = Duration::from_secs(4);
                                 fetch_mailbox_after = Some(Instant::now() + gap);
                             }
                         }
@@ -5594,10 +5593,28 @@ pub async fn run_chat_network(
                                          }
                                          swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
                                      }
+                                     // Не копим десятки протухших LAN-адресов: держим последние 4.
+                                     const MAX_CONTACT_ADDRS: usize = 4;
+                                     if list.len() > MAX_CONTACT_ADDRS {
+                                         let drain = list.len() - MAX_CONTACT_ADDRS;
+                                         list.drain(0..drain);
+                                     }
                                  }
+                                 if swarm.is_connected(&peer_id) {
+                                     continue;
+                                 }
+                                 if contact_dial_at
+                                     .get(&peer_id)
+                                     .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+                                 {
+                                     continue;
+                                 }
+                                 contact_dial_at.insert(peer_id, Instant::now());
                                  let lan: Vec<Multiaddr> = safe
                                      .iter()
                                      .filter(|a| !is_circuit_addr(a))
+                                     .rev()
+                                     .take(4)
                                      .cloned()
                                      .collect();
                                  debug!(
@@ -11038,8 +11055,8 @@ pub async fn run_chat_network(
                                             let _ = swarm.disconnect_peer_id(peer);
                                             peer_ping_fail_streak.remove(&peer);
                                         }
-                                    } else if *streak >= 2 {
-                                        // Zombie: Mac «в сети», Windows нет / RR мёртв.
+                                    } else if *streak >= 4 {
+                                        // Zombie: 4 провала ping подряд (~80–160 с) — рвём и перенабираем.
                                         peer_ping_fail_streak.remove(&peer);
                                         let _ = swarm.disconnect_peer_id(peer);
                                         redial_contact_hard(
@@ -11048,7 +11065,7 @@ pub async fn run_chat_network(
                                             &reconnect_targets,
                                             &void_bootstraps,
                                         );
-                                    } else if reconnect_targets.contains_key(&peer) {
+                                    } else if *streak >= 2 && reconnect_targets.contains_key(&peer) {
                                         dial_peer_live_circuits(
                                             &mut swarm,
                                             peer,
