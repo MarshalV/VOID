@@ -326,13 +326,14 @@ fn onion_rt_hops_for(
     dest: PeerId,
     connected: impl Iterator<Item = PeerId>,
 ) -> Option<(Vec<(PeerId, [u8; 32])>, PeerId, bool)> {
-    let connected: HashSet<PeerId> = connected.collect();
+    let connected_all: HashSet<PeerId> = connected.collect();
     let mut g = ONION_RT.lock().ok()?;
     let rt = g.as_mut()?;
     // Живой чат на bootstrap не прячем. Store/Query идут через onion_rt_mailbox_hops.
     if rt.bootstraps.contains(&dest) {
         return None;
     }
+    let connected = direct_or_all_connected(&connected_all, rt);
     let guard_live = rt.guard.and_then(|(p, at)| {
         if at.elapsed() < GUARD_TTL && connected.contains(&p) && rt.keys.contains_key(&p) {
             Some(p)
@@ -477,6 +478,33 @@ fn onion_rt_set_relay_peers(relay_peers: HashSet<PeerId>) {
     }
 }
 
+fn onion_rt_is_relay_peer(peer: PeerId) -> bool {
+    ONION_RT
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|rt| rt.relay_peers.contains(&peer)))
+        .unwrap_or(false)
+}
+
+fn direct_or_all_connected(
+    connected: &HashSet<PeerId>,
+    rt: &OnionRuntime,
+) -> HashSet<PeerId> {
+    let direct: HashSet<PeerId> = connected
+        .iter()
+        .copied()
+        .filter(|p| !rt.relay_peers.contains(p))
+        .collect();
+    let has_direct_entry = direct
+        .iter()
+        .any(|p| rt.bootstraps.contains(p) && rt.keys.contains_key(p));
+    if has_direct_entry {
+        direct
+    } else {
+        connected.clone()
+    }
+}
+
 fn onion_rt_set_trace(enabled: bool) {
     if let Ok(mut g) = ONION_RT.lock() {
         if let Some(rt) = g.as_mut() {
@@ -519,9 +547,10 @@ fn onion_rt_note(dir: &str, dest: PeerId, hops: &[PeerId]) {
 fn onion_rt_poll_ui(
     connected: impl Iterator<Item = PeerId>,
 ) -> Option<(Vec<String>, Vec<OnionTraceItem>)> {
-    let connected: Vec<PeerId> = connected.collect();
+    let connected_all: HashSet<PeerId> = connected.collect();
     let mut g = ONION_RT.lock().ok()?;
     let rt = g.as_mut()?;
+    let connected = direct_or_all_connected(&connected_all, rt);
     let policy = hop_policy(rt);
     let hops = crate::onion::select_hops(
         connected.into_iter(),
@@ -802,7 +831,7 @@ fn merge_bootstraps_into_swarm(
     if added > 0 {
         void_bootstraps.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
         void_bootstraps.dedup_by(|a, b| a == b);
-        *bootstrap_peer_ids = bootstrap_peer_ids_from(void_bootstraps);
+        bootstrap_peer_ids.extend(bootstrap_peer_ids_from(void_bootstraps));
         // Не dial здесь: второй TCP к ноде (тот же host / другая нода)
         // рвёт HOP-стрим. Набор — через dial_missing_bootstraps после Hop.
     }
@@ -3027,7 +3056,10 @@ fn dispatch_mailbox_stores(
     }
     let recip = recipient.to_string();
     let ready = onion_rt_mailbox_hops(dest, swarm.connected_peers().copied()).is_some();
-    let connected = swarm.is_connected(&dest);
+    // Circuit-соединение от exit-ноды предназначено для доставки OnionDeliver,
+    // а не для заливки тяжёлого OfflineMailboxStore — при наличии прямого entry
+    // отправляем почту через 2-хопный mailbox onion.
+    let connected = swarm.is_connected(&dest) && !onion_rt_is_relay_peer(dest);
     let now = crate::offline_mail::prekey_unix_now();
     let mut in_flight = store_track.values().filter(|e| e.dest == dest).count()
         + mailbox_onion_inflight_stores(dest);
@@ -3310,7 +3342,7 @@ fn query_relay_mailbox(
     let boot: Vec<PeerId> = swarm
         .connected_peers()
         .copied()
-        .filter(|p| bootstrap_peer_ids.contains(p))
+        .filter(|p| bootstrap_peer_ids.contains(p) && !onion_rt_is_relay_peer(*p))
         .collect();
     let peers: Vec<PeerId> = if !boot.is_empty() {
         boot
@@ -3356,9 +3388,14 @@ fn query_relay_mailbox(
             sent = true;
         }
     }
-    // Неподключённые напрямую bootstrap-ноды (например, вторая нода из gossip)
-    // опрашиваем по onion: MailboxChallengeRequest → подпись → OfflineMailboxQuery.
-    let connected_set: HashSet<PeerId> = swarm.connected_peers().copied().collect();
+    // Неподключённые напрямую bootstrap-ноды (например, вторая нода из gossip или
+    // временно подключённая только по p2p-circuit) опрашиваем по onion:
+    // MailboxChallengeRequest → подпись → OfflineMailboxQuery.
+    let connected_set: HashSet<PeerId> = swarm
+        .connected_peers()
+        .copied()
+        .filter(|p| !onion_rt_is_relay_peer(*p))
+        .collect();
     for dest in onion_rt_mailbox_targets(&connected_set, bootstrap_peer_ids, local_peer_id) {
         if !mailbox_onion_can_query(dest) {
             continue;
@@ -4815,7 +4852,7 @@ async fn ensure_e2ee_handshake_started(
     if local_peer_id > peer_id && !force {
         return false;
     }
-    const STALE_HELLO: Duration = Duration::from_secs(20);
+    const STALE_HELLO: Duration = Duration::from_secs(8);
     let stale = handshake_started
         .get(&peer_id)
         .map(|t| t.elapsed() >= STALE_HELLO)
@@ -7144,7 +7181,9 @@ pub async fn run_chat_network(
                         );
                     }
                     for b in &bootstrap_peer_ids {
-                        if swarm.is_connected(b) && !relay_circuit_reserved.contains(b)
+                        if swarm.is_connected(b)
+                            && !relay_peers.contains(b)
+                            && !relay_circuit_reserved.contains(b)
                             && !relay_hop_pending.contains(b)
                             && !relay_hop_listeners.contains_key(b)
                             && !relay_listen_attempt_at.contains_key(b)
@@ -7335,8 +7374,12 @@ pub async fn run_chat_network(
                                                 None,
                                                 V1Packet::Ack,
                                             );
-                                            let from_hop = identified_onion_hops.contains(&peer)
-                                                && bootstrap_peer_ids.contains(&peer)
+                                            // OnionDeliver (v2) end-to-end зашифрован на X25519-ключ получателя
+                                            // (seal_deliver), а onion_keys заполняется только проверенными
+                                            // Ed25519-подписью ключами нод (Identify или доверенный BootstrapGossip).
+                                            // Не требуем identified_onion_hops: exit-нода при подключении через
+                                            // circuit может отправить OnionDeliver на десятки мс раньше прихода её Identify.
+                                            let from_hop = bootstrap_peer_ids.contains(&peer)
                                                 && onion_keys.contains_key(&peer);
                                             let opened_plain = from_hop
                                                 .then(|| crate::onion::b64_decode(&body_b64))
@@ -7443,10 +7486,18 @@ pub async fn run_chat_network(
                                                     request = V1Packet::Ack;
                                                 }
                                                 _ => {
+                                                    let reason = if !from_hop {
+                                                        "неизвестный hop (нет в bootstrap/onion_keys)"
+                                                    } else if opened_plain.is_none() {
+                                                        "open_deliver не расшифрован"
+                                                    } else {
+                                                        "decode_v2_mail / тип кадра не подошёл"
+                                                    };
                                                     warn!(
-                                                        "[{}] 🧅 OnionDeliver от {} отброшен",
+                                                        "[{}] 🧅 OnionDeliver от {} отброшен ({})",
                                                         now,
-                                                        &peer.to_string()[..8.min(peer.to_string().len())]
+                                                        &peer.to_string()[..8.min(peer.to_string().len())],
+                                                        reason
                                                     );
                                                 }
                                             }
@@ -10370,8 +10421,8 @@ pub async fn run_chat_network(
                                         if rewritten.is_empty() {
                                             rewritten.push(next.to_string());
                                         }
-                                        bootstrap_peer_ids =
-                                            bootstrap_peer_ids_from(&void_bootstraps);
+                                        bootstrap_peer_ids
+                                            .extend(bootstrap_peer_ids_from(&void_bootstraps));
                                         configured_bootstrap_ids.insert(peer_id);
                                         onion_rt_set_keys(
                                             onion_keys.clone(),
@@ -10402,15 +10453,6 @@ pub async fn run_chat_network(
                             reconnect_queue.remove(&peer_id);
                             bootstrap_fail_streak.remove(&peer_id);
                             peer_ping_fail_streak.remove(&peer_id);
-                            flush_pending_relay_for_peer(
-                                &mut swarm,
-                                &mut pending_relay,
-                                &mut pending_relay_gates,
-                                &mut outbound_mailbox_stores,
-                                peer_id,
-                                &write_grants,
-                            );
-
                             // Определяем, идёт ли соединение через relay.
                             let is_relay_conn = match endpoint {
                                 libp2p::core::ConnectedPoint::Dialer { address, .. } => {
@@ -10429,6 +10471,17 @@ pub async fn run_chat_network(
                                 }
                             }
                             onion_rt_set_relay_peers(relay_peers.clone());
+
+                            if !is_relay_conn {
+                                flush_pending_relay_for_peer(
+                                    &mut swarm,
+                                    &mut pending_relay,
+                                    &mut pending_relay_gates,
+                                    &mut outbound_mailbox_stores,
+                                    peer_id,
+                                    &write_grants,
+                                );
+                            }
 
                             // Живой dialer-адрес bootstrap нужен для Hop listen
                             // (публичный IP раньше отбрасывался → пустой relay_src).
@@ -10584,7 +10637,8 @@ pub async fn run_chat_network(
                                     }
                                     if peer_id != local_peer_id && !void_bootstraps.contains(&addr) {
                                         void_bootstraps.push(addr.clone());
-                                        bootstrap_peer_ids = bootstrap_peer_ids_from(&void_bootstraps);
+                                        bootstrap_peer_ids
+                                            .extend(bootstrap_peer_ids_from(&void_bootstraps));
                                         onion_rt_set_keys(
                                             onion_keys.clone(),
                                             bootstrap_peer_ids.clone(),
@@ -11030,7 +11084,9 @@ pub async fn run_chat_network(
                                             }
                                         }
                                     }
-                                    if !relay_circuit_reserved.contains(&peer_id) {
+                                    if !relay_circuit_reserved.contains(&peer_id)
+                                        && !relay_peers.contains(&peer_id)
+                                    {
                                         // Не listen_on в том же тике, что Identify:
                                         // relay client ещё без этого conn → второй
                                         // dial на Reserve.
