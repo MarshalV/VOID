@@ -711,6 +711,15 @@ impl Inner {
                 other => self.append_offline_attach(&mut items, me, other),
             }
         }
+        // Текстовые/управляющие письма (dm/group/group_sync) всегда идут раньше
+        // тяжёлых чанков файлов и голосовых, чтобы чат не стоял за 100 чанками.
+        items.sort_by_key(|it| {
+            matches!(
+                it.kind.as_str(),
+                crate::offline_mail::OFFLINE_VOICE_CHUNK_KIND
+                    | crate::offline_mail::OFFLINE_FILE_CHUNK_KIND
+            )
+        });
         items
     }
 
@@ -1725,6 +1734,9 @@ impl Inner {
     }
 
     fn ingest_offline_mailbox(&mut self, envelopes: Vec<crate::offline_mail::OfflineEnvelope>) {
+        let total = envelopes.len();
+        let mut skipped_dup = 0usize;
+        let mut opened = 0usize;
         let mut any = false;
         let mut inbound: Vec<(PeerId, String)> = Vec::new();
         let mut group_syncs: Vec<(
@@ -1749,6 +1761,7 @@ impl Inner {
             let identity = self.offline_identity.clone();
             for env in envelopes {
                 if self.offline_mail_processed.contains(&env.message_id) {
+                    skipped_dup += 1;
                     continue;
                 }
                 let mut open_attempt = {
@@ -1821,6 +1834,7 @@ impl Inner {
                         continue;
                     }
                 };
+                opened += 1;
                 match kind.as_str() {
                     "dm" | "group" => {
                         let Ok(msg) = serde_json::from_slice::<ChatMessage>(&plaintext) else {
@@ -1957,6 +1971,12 @@ impl Inner {
         }
         for (pid, name) in inbound {
             self.note_inbound_peer(pid, &name);
+        }
+        if total > 0 {
+            tracing::debug!(
+                "VOID: ingest_offline_mailbox total={} skipped_dup={} opened={} new_visible={}",
+                total, skipped_dup, opened, any
+            );
         }
         if any {
             if self.selected_chat.is_empty() {

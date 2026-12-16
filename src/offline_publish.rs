@@ -130,6 +130,12 @@ impl PendingRelayQueue {
     pub(crate) fn relay_peer_ids(&self) -> Vec<PeerId> {
         self.by_relay.keys().copied().collect()
     }
+
+    pub(crate) fn has_recipient(&self, recipient: PeerId) -> bool {
+        self.by_relay
+            .values()
+            .any(|slot| slot.iter().any(|(r, envs)| *r == recipient && !envs.is_empty()))
+    }
 }
 
 #[cfg(test)]

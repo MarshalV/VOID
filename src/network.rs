@@ -202,6 +202,14 @@ fn mailbox_onion_inflight_stores(dest: PeerId) -> usize {
         .count()
 }
 
+fn mailbox_onion_has_recipient_store(recipient: PeerId) -> bool {
+    let mut g = mailbox_onion_maps();
+    g.sweep();
+    g.by_token.values().any(|(wait, _)| {
+        matches!(wait, MailboxOnionWait::Store { recipient: r, .. } if *r == recipient)
+    })
+}
+
 fn mailbox_onion_can_query(dest: PeerId) -> bool {
     let mut g = mailbox_onion_maps();
     g.sweep();
@@ -2518,6 +2526,7 @@ async fn finish_opk_half(
     outbound_mailbox_stores: &mut MailboxStoreTrack,
     pending_kad_mail: &mut HashMap<kad::QueryId, MailboxKadOp>,
     write_grants: &HashMap<PeerId, crate::queue_mail::QueueGrant>,
+    stored_mail_ids: &HashMap<(PeerId, String), HashSet<PeerId>>,
     outbound_prekey_gets: &OutboundPrekeyGets,
     event_tx: &mpsc::Sender<NetworkEvent>,
 ) {
@@ -2571,6 +2580,7 @@ async fn finish_opk_half(
             outbound_mailbox_stores,
             pending_kad_mail,
             write_grants,
+            stored_mail_ids,
             recipient,
             material.spk,
             material.opk_id,
@@ -2598,6 +2608,7 @@ async fn finish_opk_half(
                 outbound_mailbox_stores,
                 pending_kad_mail,
                 write_grants,
+                stored_mail_ids,
                 recipient,
                 spk.pk,
                 [0u8; 16],
@@ -2652,6 +2663,7 @@ fn seal_and_publish_offline_batch(
     outbound_mailbox_stores: &mut MailboxStoreTrack,
     pending_kad_mail: &mut HashMap<kad::QueryId, MailboxKadOp>,
     write_grants: &HashMap<PeerId, crate::queue_mail::QueueGrant>,
+    stored_mail_ids: &HashMap<(PeerId, String), HashSet<PeerId>>,
     recipient: PeerId,
     pk_bytes: [u8; 32],
     opk_id: [u8; 16],
@@ -2737,11 +2749,13 @@ fn seal_and_publish_offline_batch(
         outbound_mailbox_stores,
         &handoff,
         write_grants.get(&recipient),
+        stored_mail_ids,
     );
     if let Some(h) = &handoff {
         let tracked = outbound_mailbox_stores
             .values()
-            .any(|e| Arc::ptr_eq(&e.handoff, h));
+            .any(|e| Arc::ptr_eq(&e.handoff, h))
+            || mailbox_onion_has_handoff(h);
         let queued = pending_relay_gates.values().any(|g| Arc::ptr_eq(g, h));
         if !tracked && !queued && !accept_dht_as_full_handoff(&sealed, allow_dht) {
             warn!("VOID: нет bootstrap-ноды для offline (после prekey)");
@@ -3157,6 +3171,7 @@ fn fanout_relay_to_bootstraps(
     store_track: &mut MailboxStoreTrack,
     handoff: &Option<Arc<ActiveHandoff>>,
     grant: Option<&crate::queue_mail::QueueGrant>,
+    stored_mail_ids: &HashMap<(PeerId, String), HashSet<PeerId>>,
 ) {
     if envelopes.is_empty() {
         return;
@@ -3165,11 +3180,24 @@ fn fanout_relay_to_bootstraps(
         if *pid == local_peer_id || *pid == recipient {
             continue;
         }
+        let need: Vec<OfflineEnvelope> = envelopes
+            .iter()
+            .filter(|env| {
+                let item_id = resolve_outer_item_id(&env.message_id);
+                !stored_mail_ids
+                    .get(&(recipient, item_id))
+                    .is_some_and(|nodes| nodes.contains(pid))
+            })
+            .cloned()
+            .collect();
+        if need.is_empty() {
+            continue;
+        }
         let queued = dispatch_mailbox_stores(
             swarm,
             *pid,
             recipient,
-            envelopes,
+            &need,
             pending_relay,
             pending_relay_gates,
             store_track,
@@ -3202,6 +3230,7 @@ fn publish_relay_mail(
     store_track: &mut MailboxStoreTrack,
     handoff: &Option<Arc<ActiveHandoff>>,
     grant: Option<&crate::queue_mail::QueueGrant>,
+    stored_mail_ids: &HashMap<(PeerId, String), HashSet<PeerId>>,
 ) {
     // With bootstraps: mail goes only to them. Without (LAN): connected peers
     // are the store, their Ack settles the gate.
@@ -3228,6 +3257,7 @@ fn publish_relay_mail(
         store_track,
         handoff,
         grant,
+        stored_mail_ids,
     );
 }
 
@@ -3870,6 +3900,22 @@ fn settle_mailbox_onion_plain(
             V1Packet::OfflineMailboxDeliver { envelopes },
         ) if !envelopes.is_empty() => {
             mailbox_onion_reset_query_cooldown(dest);
+            // Сразу конвейерим следующий опрос этого же ящика без ожидания
+            // 500ms + mailbox_tick + MIN_GAP, пока ящик не вернёт пустой Ack.
+            let req = V1Packet::MailboxChallengeRequest {
+                recipient: local_peer_id.to_string(),
+            };
+            if let Some(rid) = send_v1_to_peer(swarm, dest, req) {
+                if let Some(token) = mailbox_onion_rr_token(&rid) {
+                    mailbox_onion_insert(token, MailboxOnionWait::Challenge { dest });
+                    mailbox_onion_mark_queried(dest);
+                    let short = dest.to_string();
+                    debug!(
+                        "[mailbox] 🧅 MailboxChallengeRequest → {} (добор)",
+                        &short[..8.min(short.len())]
+                    );
+                }
+            }
             MailboxOnionIn::Deliver(envelopes)
         }
         (MailboxOnionWait::Query { dest }, V1Packet::Ack) => {
@@ -7082,7 +7128,9 @@ pub async fn run_chat_network(
                                         .any(|(r, _, _)| *r == recipient)
                                         || outbound_mailbox_stores
                                             .values()
-                                            .any(|e| e.recipient == recipient);
+                                            .any(|e| e.recipient == recipient)
+                                        || mailbox_onion_has_recipient_store(recipient)
+                                        || pending_relay.has_recipient(recipient);
                                     if busy {
                                         recip_done(false);
                                         continue;
@@ -9381,6 +9429,7 @@ pub async fn run_chat_network(
                                                         &mut outbound_mailbox_stores,
                                                         &mut pending_kad_mail,
                                                         &write_grants,
+                                                        &stored_mail_ids,
                                                         recipient,
                                                         material.spk,
                                                         material.opk_id,
@@ -9416,6 +9465,7 @@ pub async fn run_chat_network(
                                                         &mut outbound_mailbox_stores,
                                                         &mut pending_kad_mail,
                                                         &write_grants,
+                                                        &stored_mail_ids,
                                                         recipient,
                                                         public_key,
                                                         [0u8; 16],
@@ -11477,6 +11527,7 @@ pub async fn run_chat_network(
                                                     &mut outbound_mailbox_stores,
                                                     &mut pending_kad_mail,
                                                     &write_grants,
+                                                    &stored_mail_ids,
                                                     &outbound_prekey_gets,
                                                     &event_tx,
                                                 )
@@ -11546,6 +11597,7 @@ pub async fn run_chat_network(
                                                     &mut outbound_mailbox_stores,
                                                     &mut pending_kad_mail,
                                                     &write_grants,
+                                                    &stored_mail_ids,
                                                     &outbound_prekey_gets,
                                                     &event_tx,
                                                 )
