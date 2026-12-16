@@ -27,8 +27,9 @@ pub const MAILBOX_TTL_SECS: u64 = 60 * 60 * 24 * 7;
 /// Offline-доставка голосовых: аудио режется на кусочки и уходит через тот же
 /// relay/bootstrap store-and-forward канал, что и офлайн-почта для текста
 /// (DHT-запись мимо — там жёсткий лимит 64 КБ на весь ящик, см. mailbox_record_key).
-/// 14 KiB после шифрования + JSON (~3.5x) помещается в 64 KiB бакет `mailbox onion`.
-pub const OFFLINE_VOICE_CHUNK_SIZE: usize = 14 * 1024;
+/// 11 KiB после pad (12 KiB) + ML-KEM-768 (~1.1 KiB) + JSON (~3.6x ≈ 49 KiB)
+/// гарантированно помещается в 64 KiB бакет `mailbox onion`.
+pub const OFFLINE_VOICE_CHUNK_SIZE: usize = 11 * 1024;
 /// Максимальный размер WAV, который мы согласны прогонять через offline-очередь
 /// целиком (иначе — только метаданные, аудио дождётся живой передачи).
 pub const OFFLINE_VOICE_MAX_BYTES: u64 = 3 * 1024 * 1024;

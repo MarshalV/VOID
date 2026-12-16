@@ -105,7 +105,7 @@ fn onion_take_outbound(id: &libp2p::request_response::OutboundRequestId) -> bool
 
 enum MailboxOnionWait {
     Store {
-        handoff: Arc<ActiveHandoff>,
+        handoff: Option<Arc<ActiveHandoff>>,
         message_id: String,
         dest: PeerId,
         recipient: PeerId,
@@ -189,7 +189,7 @@ fn mailbox_onion_has_handoff(handoff: &Arc<ActiveHandoff>) -> bool {
     let mut g = mailbox_onion_maps();
     g.sweep();
     g.by_token.values().any(|(wait, _)| {
-        matches!(wait, MailboxOnionWait::Store { handoff: saved, .. } if Arc::ptr_eq(saved, handoff))
+        matches!(wait, MailboxOnionWait::Store { handoff: Some(saved), .. } if Arc::ptr_eq(saved, handoff))
     })
 }
 
@@ -400,9 +400,10 @@ fn onion_rt_mailbox_hops(
     let dest_pk = *rt.keys.get(&dest)?;
     let mut keys = rt.keys.clone();
     keys.remove(&dest);
+    let entry_pool = direct_or_all_connected(&connected, rt);
     let entry_live = keys
         .keys()
-        .any(|peer| rt.bootstraps.contains(peer) && connected.contains(peer));
+        .any(|peer| rt.bootstraps.contains(peer) && entry_pool.contains(peer));
     if !entry_live {
         return None;
     }
@@ -411,7 +412,7 @@ fn onion_rt_mailbox_hops(
         policy.guard = None;
     }
     let mut hops = crate::onion::select_hops(
-        connected.iter().copied().filter(|peer| *peer != dest),
+        entry_pool.iter().copied().filter(|peer| *peer != dest),
         &rt.bootstraps,
         &keys,
         &rt.hop_addrs,
@@ -433,7 +434,8 @@ fn onion_rt_mailbox_hops(
     Some((hops, rt.local))
 }
 
-/// Known bootstrap nodes that are NOT directly connected, reachable via 2+ hop mailbox onion.
+/// Known bootstrap nodes reachable via 2+ hop mailbox onion (including directly connected ones,
+/// so mailbox queries also hide the client behind a different entry hop when 2+ nodes are live).
 fn onion_rt_mailbox_targets(
     connected: &HashSet<PeerId>,
     extra_bootstraps: &HashSet<PeerId>,
@@ -447,7 +449,7 @@ fn onion_rt_mailbox_targets(
     }
     candidates
         .into_iter()
-        .filter(|pid| *pid != local && !connected.contains(pid))
+        .filter(|pid| *pid != local)
         .filter(|pid| onion_rt_mailbox_hops(*pid, connected.iter().copied()).is_some())
         .collect()
 }
@@ -3004,17 +3006,15 @@ fn track_mailbox_rr(
     queue_fallback: Option<([u8; 32], OfflineEnvelope)>,
 ) {
     if let Some(token) = mailbox_onion_rr_token(&rid) {
-        if let Some(h) = handoff {
-            mailbox_onion_insert(
-                token,
-                MailboxOnionWait::Store {
-                    handoff: h.clone(),
-                    message_id,
-                    dest,
-                    recipient,
-                },
-            );
-        }
+        mailbox_onion_insert(
+            token,
+            MailboxOnionWait::Store {
+                handoff: handoff.clone(),
+                message_id,
+                dest,
+                recipient,
+            },
+        );
         return;
     }
     if let Some(h) = handoff {
@@ -3075,6 +3075,24 @@ fn dispatch_mailbox_stores(
             continue;
         }
         let packet = peer_mailbox_packet(&recip, env);
+        // При наличии 2+ живых нод с v2-дескрипторами отправляем офлайн-почту
+        // через 2+/3-хопный mailbox onion даже к напрямую подключённой ноде,
+        // чтобы ящик не видел IP/PeerId отправителя.
+        if ready && envelope_fits_mailbox_onion(&packet) {
+            if let Some(rid) = send_v1_to_peer(swarm, dest, packet.clone()) {
+                track_mailbox_rr(
+                    rid,
+                    store_track,
+                    handoff,
+                    recipient,
+                    env.message_id.clone(),
+                    dest,
+                    None,
+                );
+                in_flight += 1;
+                continue;
+            }
+        }
         if connected {
             if let Some(g) = active_grant {
                 if let Some(extra) = queue_store_packet(env, Some(g)) {
@@ -3114,21 +3132,6 @@ fn dispatch_mailbox_stores(
             );
             in_flight += 1;
             continue;
-        }
-        if ready && envelope_fits_mailbox_onion(&packet) {
-            if let Some(rid) = send_v1_to_peer(swarm, dest, packet.clone()) {
-                track_mailbox_rr(
-                    rid,
-                    store_track,
-                    handoff,
-                    recipient,
-                    env.message_id.clone(),
-                    dest,
-                    None,
-                );
-                in_flight += 1;
-                continue;
-            }
         }
         queued.push(env.clone());
     }
@@ -3359,25 +3362,37 @@ fn query_relay_mailbox(
     } else {
         peers
     };
-    if peers_to_query.is_empty() {
+    let connected_set: HashSet<PeerId> = swarm
+        .connected_peers()
+        .copied()
+        .filter(|p| !onion_rt_is_relay_peer(*p))
+        .collect();
+    let onion_targets =
+        onion_rt_mailbox_targets(&connected_set, bootstrap_peer_ids, local_peer_id);
+    let onion_target_set: HashSet<PeerId> = onion_targets.iter().copied().collect();
+    if peers_to_query.is_empty() && onion_targets.is_empty() {
         return false;
     }
-    *last_query_at = Some(Instant::now());
-    // Диспетчер (bootstrap) отдаёт слот PeerId на OfflineMailboxQuery { recipient }
-    // и только если TCP-пир — сам получатель. MailboxChallengeRequest он не
-    // разбирает и молча закрывает запрос, поэтому ждать от него challenge нельзя.
+    // Диспетчер (bootstrap) отдаёт слот PeerId на прямой OfflineMailboxQuery { recipient }
+    // когда до него нет 2+/3-хопного onion-маршрута (например, 1 нода в сети).
+    // При наличии 2+ живых нод с v2-дескрипторами опрашиваем ящики по onion:
+    // MailboxChallengeRequest → подпись → OfflineMailboxQuery.
     let (boot, neighbours): (Vec<PeerId>, Vec<PeerId>) = peers_to_query
         .into_iter()
         .partition(|p| bootstrap_peer_ids.contains(p));
     let mut sent = false;
-    if !boot.is_empty() {
+    let direct_boot: Vec<PeerId> = boot
+        .into_iter()
+        .filter(|p| !onion_target_set.contains(p))
+        .collect();
+    if !direct_boot.is_empty() {
         let packet = V1Packet::OfflineMailboxQuery {
             recipient: local_peer_id.to_string(),
             ts: 0,
             nonce: [0u8; 32],
             sig: Vec::new(),
         };
-        for peer in boot {
+        for peer in direct_boot {
             let short = peer.to_string();
             debug!(
                 "[mailbox] 📨 OfflineMailboxQuery → {}",
@@ -3388,15 +3403,7 @@ fn query_relay_mailbox(
             sent = true;
         }
     }
-    // Неподключённые напрямую bootstrap-ноды (например, вторая нода из gossip или
-    // временно подключённая только по p2p-circuit) опрашиваем по onion:
-    // MailboxChallengeRequest → подпись → OfflineMailboxQuery.
-    let connected_set: HashSet<PeerId> = swarm
-        .connected_peers()
-        .copied()
-        .filter(|p| !onion_rt_is_relay_peer(*p))
-        .collect();
-    for dest in onion_rt_mailbox_targets(&connected_set, bootstrap_peer_ids, local_peer_id) {
+    for dest in onion_targets {
         if !mailbox_onion_can_query(dest) {
             continue;
         }
@@ -3430,6 +3437,9 @@ fn query_relay_mailbox(
         );
         pending_challenges.insert(request_id);
         sent = true;
+    }
+    if sent {
+        *last_query_at = Some(Instant::now());
     }
     sent
 }
@@ -3816,7 +3826,9 @@ fn settle_mailbox_onion_plain(
             },
             V1Packet::Ack,
         ) => {
-            handoff.note_store_ack(&message_id);
+            if let Some(h) = handoff {
+                h.note_store_ack(&message_id);
+            }
             MailboxOnionIn::StoreAck {
                 dest,
                 recipient,
@@ -3824,7 +3836,9 @@ fn settle_mailbox_onion_plain(
             }
         }
         (MailboxOnionWait::Store { handoff, .. }, _) => {
-            handoff.note_fail();
+            if let Some(h) = handoff {
+                h.note_fail();
+            }
             MailboxOnionIn::Handled
         }
         (
@@ -3841,6 +3855,11 @@ fn settle_mailbox_onion_plain(
                 if let Some(rid) = send_v1_to_peer(swarm, dest, query) {
                     if let Some(token) = mailbox_onion_rr_token(&rid) {
                         mailbox_onion_insert(token, MailboxOnionWait::Query { dest });
+                        let short = dest.to_string();
+                        debug!(
+                            "[mailbox] 🧅 OfflineMailboxQuery → {}",
+                            &short[..8.min(short.len())]
+                        );
                     }
                 }
             }
@@ -3852,6 +3871,14 @@ fn settle_mailbox_onion_plain(
         ) if !envelopes.is_empty() => {
             mailbox_onion_reset_query_cooldown(dest);
             MailboxOnionIn::Deliver(envelopes)
+        }
+        (MailboxOnionWait::Query { dest }, V1Packet::Ack) => {
+            let short = dest.to_string();
+            debug!(
+                "[mailbox] 📭 🧅 Ack от {}: слот пуст",
+                &short[..8.min(short.len())]
+            );
+            MailboxOnionIn::Handled
         }
         _ => MailboxOnionIn::Handled,
     }
@@ -4117,7 +4144,9 @@ fn send_create_queue(
     let dests: Vec<PeerId> = swarm
         .connected_peers()
         .copied()
-        .filter(|p| bootstrap_peer_ids.contains(p) && *p != local_peer_id)
+        .filter(|p| {
+            bootstrap_peer_ids.contains(p) && *p != local_peer_id && !onion_rt_is_relay_peer(*p)
+        })
         .collect();
     if dests.is_empty() {
         queue_offer_due().lock().expect("queue due").insert(for_peer);
@@ -4181,7 +4210,9 @@ fn query_contact_queues(
     let dests: Vec<PeerId> = swarm
         .connected_peers()
         .copied()
-        .filter(|p| bootstrap_peer_ids.contains(p) && *p != local_peer_id)
+        .filter(|p| {
+            bootstrap_peer_ids.contains(p) && *p != local_peer_id && !onion_rt_is_relay_peer(*p)
+        })
         .collect();
     for dest in dests {
         for &queue_id in &ids {
@@ -9995,7 +10026,7 @@ pub async fn run_chat_network(
                             let mail_store = outbound_mailbox_stores.remove(&request_id).or_else(|| {
                                 match onion_hit {
                                     Some(MailboxOnionWait::Store {
-                                        handoff,
+                                        handoff: Some(handoff),
                                         message_id,
                                         dest,
                                         recipient,
@@ -12137,6 +12168,86 @@ mod mailbox_onion_path_tests {
         assert_ne!(hops[0].0, mailbox);
         assert_eq!(hops.last().map(|(peer, _)| *peer), Some(mailbox));
         assert!(onion_rt_mailbox_hops(mailbox, std::iter::once(mailbox)).is_none());
+    }
+
+    #[test]
+    fn mailbox_targets_include_directly_connected_nodes_when_two_live() {
+        let local = Keypair::generate_ed25519().public().to_peer_id();
+        let node_a = Keypair::generate_ed25519().public().to_peer_id();
+        let node_b = Keypair::generate_ed25519().public().to_peer_id();
+        let pk_a = [11u8; 32];
+        let pk_b = [22u8; 32];
+        let mut keys = HashMap::new();
+        keys.insert(node_a, pk_a);
+        keys.insert(node_b, pk_b);
+        let mut boots = HashSet::new();
+        boots.insert(node_a);
+        boots.insert(node_b);
+        onion_rt_set_keys(keys, boots.clone(), local);
+        onion_rt_set_relay_peers(HashSet::new());
+        onion_rt_put_desc(node_a, desc(pk_a));
+        onion_rt_put_desc(node_b, desc(pk_b));
+
+        let both_connected: HashSet<PeerId> = [node_a, node_b].into_iter().collect();
+        let targets: HashSet<PeerId> =
+            onion_rt_mailbox_targets(&both_connected, &boots, local)
+                .into_iter()
+                .collect();
+        assert!(targets.contains(&node_a), "node_a must be queried via onion through node_b");
+        assert!(targets.contains(&node_b), "node_b must be queried via onion through node_a");
+
+        // When node_b is only on a relay circuit, node_a must NOT route through relay-circuit node_b,
+        // while node_b CAN route through direct node_a.
+        onion_rt_set_relay_peers(std::iter::once(node_b).collect());
+        assert!(onion_rt_mailbox_hops(node_a, both_connected.iter().copied()).is_none());
+        let (hops_b, _) = onion_rt_mailbox_hops(node_b, both_connected.iter().copied())
+            .expect("node_b reachable via direct node_a");
+        assert_eq!(hops_b[0].0, node_a);
+        assert_eq!(hops_b.last().map(|(p, _)| *p), Some(node_b));
+        onion_rt_set_relay_peers(HashSet::new());
+    }
+
+    #[test]
+    fn full_mlkem_offline_chunk_fits_mailbox_onion_cell() {
+        let sender_kp = Keypair::generate_ed25519();
+        let recip_kp = Keypair::generate_ed25519();
+        let sender_peer = sender_kp.public().to_peer_id();
+        let recip_peer = recip_kp.public().to_peer_id();
+        let spk_secret = void_session::crypto::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let spk_pub = void_session::crypto::PublicKey::from(&spk_secret);
+        let (_kem_dk, kem_ek) = void_session::kem::generate();
+        let payload = crate::offline_mail::encode_voice_chunk_payload(
+            &[0x5au8; 16],
+            0,
+            10,
+            (crate::offline_mail::OFFLINE_VOICE_CHUNK_SIZE * 10) as u32,
+            &vec![0xa5u8; crate::offline_mail::OFFLINE_VOICE_CHUNK_SIZE],
+        );
+        let env = crate::offline_mail::seal_for_recipient_kem(
+            &sender_kp,
+            &recip_peer,
+            &spk_pub,
+            &sender_peer,
+            &[0x11u8; 32],
+            "fchunk:0123456789abcdef0123456789abcdef:0",
+            crate::offline_mail::OFFLINE_FILE_CHUNK_KIND,
+            &payload,
+            &kem_ek,
+        )
+        .expect("seal pq chunk");
+        let pkt = peer_mailbox_packet(&recip_peer.to_string(), &env);
+        assert!(
+            envelope_fits_mailbox_onion(&pkt),
+            "11 KiB ML-KEM chunk must fit ONION_MAILBOX_MAX_JSON_BYTES"
+        );
+        let entry = Keypair::generate_ed25519().public().to_peer_id();
+        let dest = Keypair::generate_ed25519().public().to_peer_id();
+        let local = Keypair::generate_ed25519().public().to_peer_id();
+        let hops = vec![(entry, [5u8; 32]), (dest, [6u8; 32])];
+        assert!(
+            wrap_mailbox_onion(&hops, dest, &pkt, [7u8; 16], local).is_some(),
+            "11 KiB ML-KEM chunk must wrap into 64 KiB v2 mailbox onion cell"
+        );
     }
 
     #[test]
