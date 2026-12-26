@@ -118,7 +118,8 @@ enum MailboxOnionWait {
     },
 }
 
-const MAILBOX_ONION_WAIT_TTL: Duration = Duration::from_secs(45);
+const MAILBOX_ONION_QUERY_WAIT_TTL: Duration = Duration::from_secs(12);
+const MAILBOX_ONION_STORE_WAIT_TTL: Duration = Duration::from_secs(20);
 const MAILBOX_ONION_QUERY_COOLDOWN: Duration = Duration::from_secs(3);
 
 struct MailboxOnionMaps {
@@ -130,8 +131,15 @@ struct MailboxOnionMaps {
 impl MailboxOnionMaps {
     fn sweep(&mut self) {
         let now = Instant::now();
-        self.by_token
-            .retain(|_, (_, at)| now.duration_since(*at) < MAILBOX_ONION_WAIT_TTL);
+        self.by_token.retain(|_, (wait, at)| {
+            let ttl = match wait {
+                MailboxOnionWait::Store { .. } => MAILBOX_ONION_STORE_WAIT_TTL,
+                MailboxOnionWait::Challenge { .. } | MailboxOnionWait::Query { .. } => {
+                    MAILBOX_ONION_QUERY_WAIT_TTL
+                }
+            };
+            now.duration_since(*at) < ttl
+        });
         let live: HashSet<[u8; 16]> = self.by_token.keys().copied().collect();
         self.by_rr.retain(|_, tok| live.contains(tok));
     }
@@ -202,11 +210,17 @@ fn mailbox_onion_inflight_stores(dest: PeerId) -> usize {
         .count()
 }
 
-fn mailbox_onion_has_recipient_store(recipient: PeerId) -> bool {
+fn mailbox_onion_has_item_for_dest(dest: PeerId, recipient: PeerId, item_id: &str) -> bool {
     let mut g = mailbox_onion_maps();
     g.sweep();
-    g.by_token.values().any(|(wait, _)| {
-        matches!(wait, MailboxOnionWait::Store { recipient: r, .. } if *r == recipient)
+    g.by_token.values().any(|(wait, _)| match wait {
+        MailboxOnionWait::Store {
+            dest: d,
+            recipient: r,
+            message_id,
+            ..
+        } => *d == dest && *r == recipient && resolve_outer_item_id(message_id) == item_id,
+        _ => false,
     })
 }
 
@@ -1253,7 +1267,10 @@ fn dial_bootstrap_direct(
         g.inflight_at.insert(key.clone(), Instant::now());
     }
     info!("bootstrap TCP (без проверки /p2p/) → {}", ma);
-    let opts = DialOpts::unknown_peer_id().address(ma).build();
+    let opts = DialOpts::unknown_peer_id()
+        .address(ma)
+        .allocate_new_port()
+        .build();
     if let Err(e) = swarm.dial(opts) {
         let mut g = bootstrap_ep_gate();
         g.inflight.remove(&key);
@@ -1431,11 +1448,15 @@ fn dial_peer_with_condition(
         return;
     }
     let opts = if clean.is_empty() {
-        DialOpts::peer_id(peer_id).condition(condition).build()
+        DialOpts::peer_id(peer_id)
+            .condition(condition)
+            .allocate_new_port()
+            .build()
     } else {
         DialOpts::peer_id(peer_id)
             .condition(condition)
             .addresses(clean)
+            .allocate_new_port()
             .build()
     };
     if let Err(e) = swarm.dial(opts) {
@@ -3184,9 +3205,15 @@ fn fanout_relay_to_bootstraps(
             .iter()
             .filter(|env| {
                 let item_id = resolve_outer_item_id(&env.message_id);
-                !stored_mail_ids
-                    .get(&(recipient, item_id))
-                    .is_some_and(|nodes| nodes.contains(pid))
+                let already_stored = stored_mail_ids
+                    .get(&(recipient, item_id.clone()))
+                    .is_some_and(|nodes| nodes.contains(pid));
+                let already_inflight = store_track.values().any(|e| {
+                    e.dest == *pid
+                        && e.recipient == recipient
+                        && resolve_outer_item_id(&e.outer_id) == item_id
+                }) || mailbox_onion_has_item_for_dest(*pid, recipient, &item_id);
+                !already_stored && !already_inflight
             })
             .cloned()
             .collect();
@@ -7097,14 +7124,22 @@ pub async fn run_chat_network(
                                         .as_ref()
                                         .map(|g| once_publish_gate(g.clone()))
                                         .unwrap_or_else(|| Arc::new(|_| {}) as PublishDone);
-                                    let connected_boots: Vec<PeerId> = swarm
-                                        .connected_peers()
+                                    let reachable_boots: Vec<PeerId> = bootstrap_peer_ids
+                                        .iter()
                                         .copied()
                                         .filter(|p| {
-                                            bootstrap_peer_ids.contains(p) && *p != local_peer_id
+                                            *p != local_peer_id
+                                                && *p != recipient
+                                                && ((swarm.is_connected(p)
+                                                    && !onion_rt_is_relay_peer(*p))
+                                                    || onion_rt_mailbox_hops(
+                                                        *p,
+                                                        swarm.connected_peers().copied(),
+                                                    )
+                                                    .is_some())
                                         })
                                         .collect();
-                                    let batch: Vec<_> = batch
+                                    let need_store: Vec<_> = batch
                                         .into_iter()
                                         .filter(|item| {
                                             let Some(nodes) = stored_mail_ids
@@ -7112,26 +7147,78 @@ pub async fn run_chat_network(
                                             else {
                                                 return true;
                                             };
-                                            if connected_boots.is_empty() {
+                                            if reachable_boots.is_empty() {
                                                 nodes.is_empty()
                                             } else {
-                                                !connected_boots.iter().all(|b| nodes.contains(b))
+                                                !reachable_boots.iter().all(|b| nodes.contains(b))
                                             }
                                         })
                                         .collect();
-                                    if batch.is_empty() {
+                                    if need_store.is_empty() {
                                         recip_done(true);
                                         continue;
                                     }
-                                    let busy = outbound_prekey_gets
-                                        .values()
-                                        .any(|(r, _, _)| *r == recipient)
-                                        || outbound_mailbox_stores
-                                            .values()
-                                            .any(|e| e.recipient == recipient)
-                                        || mailbox_onion_has_recipient_store(recipient)
-                                        || pending_relay.has_recipient(recipient);
-                                    if busy {
+                                    // Filter out items already in-flight or queued on EVERY
+                                    // currently reachable bootstrap. Offline/unreachable bootstraps
+                                    // in `pending_relay` must NEVER block publishing new messages
+                                    // to live bootstraps!
+                                    let batch: Vec<_> = need_store
+                                        .into_iter()
+                                        .filter(|item| {
+                                            if reachable_boots.is_empty() {
+                                                return true;
+                                            }
+                                            reachable_boots.iter().any(|b| {
+                                                let stored = stored_mail_ids
+                                                    .get(&(recipient, item.message_id.clone()))
+                                                    .is_some_and(|nodes| nodes.contains(b));
+                                                if stored {
+                                                    return false;
+                                                }
+                                                let inflight_rr =
+                                                    outbound_mailbox_stores.values().any(|e| {
+                                                        e.dest == *b
+                                                            && e.recipient == recipient
+                                                            && resolve_outer_item_id(&e.outer_id)
+                                                                == item.message_id
+                                                    });
+                                                let inflight_onion =
+                                                    mailbox_onion_has_item_for_dest(
+                                                        *b,
+                                                        recipient,
+                                                        &item.message_id,
+                                                    );
+                                                let queued_live = pending_relay.has_item_for_relay(
+                                                    *b,
+                                                    recipient,
+                                                    &item.message_id,
+                                                    resolve_outer_item_id,
+                                                );
+                                                !inflight_rr && !inflight_onion && !queued_live
+                                            })
+                                        })
+                                        .collect();
+                                    if batch.is_empty() {
+                                        recip_done(false);
+                                        continue;
+                                    }
+                                    // If a PrekeyGet is already in flight for this recipient, merge
+                                    // any newly arrived items into it instead of dropping them.
+                                    let mut merged_into_prekey = false;
+                                    for (r, existing_items, _) in outbound_prekey_gets.values_mut() {
+                                        if *r == recipient {
+                                            merged_into_prekey = true;
+                                            for item in &batch {
+                                                if !existing_items
+                                                    .iter()
+                                                    .any(|e| e.message_id == item.message_id)
+                                                {
+                                                    existing_items.push(item.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if merged_into_prekey {
                                         recip_done(false);
                                         continue;
                                     }
@@ -7409,6 +7496,7 @@ pub async fn run_chat_network(
                                 let mdns_opts = DialOpts::peer_id(peer_id)
                                     .condition(libp2p::swarm::dial_opts::PeerCondition::NotDialing)
                                     .addresses(vec![addr.clone()])
+                                    .allocate_new_port()
                                     .build();
                                 let _ = swarm.dial(mdns_opts);
 

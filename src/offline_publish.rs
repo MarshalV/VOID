@@ -111,10 +111,22 @@ impl PendingRelayQueue {
                 if existing.iter().any(|e| e.message_id == env.message_id) {
                     continue;
                 }
-                existing.push(env);
+                if !env.is_offline_blob() {
+                    // Place small text/control/meta envelopes ahead of bulk file/voice chunks
+                    // so chat messages are never blocked behind dozens of chunks.
+                    let insert_at = existing
+                        .iter()
+                        .position(|e| e.is_offline_blob())
+                        .unwrap_or(existing.len());
+                    existing.insert(insert_at, env);
+                } else {
+                    existing.push(env);
+                }
             }
         } else {
-            slot.push((recipient, envelopes));
+            let mut ordered = envelopes;
+            ordered.sort_by_key(|e| e.is_offline_blob());
+            slot.push((recipient, ordered));
         }
     }
 
@@ -131,10 +143,18 @@ impl PendingRelayQueue {
         self.by_relay.keys().copied().collect()
     }
 
-    pub(crate) fn has_recipient(&self, recipient: PeerId) -> bool {
-        self.by_relay
-            .values()
-            .any(|slot| slot.iter().any(|(r, envs)| *r == recipient && !envs.is_empty()))
+    pub(crate) fn has_item_for_relay(
+        &self,
+        relay: PeerId,
+        recipient: PeerId,
+        item_id: &str,
+        resolve: impl Fn(&str) -> String,
+    ) -> bool {
+        self.by_relay.get(&relay).is_some_and(|slot| {
+            slot.iter().any(|(r, envs)| {
+                *r == recipient && envs.iter().any(|e| resolve(&e.message_id) == item_id)
+            })
+        })
     }
 }
 
@@ -204,6 +224,32 @@ mod tests {
         q.enqueue(r1, recip, vec![env("m2", "dm"), env("m1", "dm")]);
         assert_eq!(q.take_for(&r1)[0].1.len(), 2);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pending_queue_prioritizes_text_over_chunks_and_checks_per_relay() {
+        let r_online = PeerId::random();
+        let r_offline = PeerId::random();
+        let recip = PeerId::random();
+        let mut q = PendingRelayQueue::default();
+        q.enqueue(
+            r_online,
+            recip,
+            vec![
+                env("c0", OFFLINE_VOICE_CHUNK_KIND),
+                env("c1", OFFLINE_VOICE_CHUNK_KIND),
+            ],
+        );
+        q.enqueue(r_online, recip, vec![env("text1", "dm")]);
+        q.enqueue(r_offline, recip, vec![env("old_chunk", OFFLINE_VOICE_CHUNK_KIND)]);
+
+        assert!(q.has_item_for_relay(r_online, recip, "c0", |s| s.to_string()));
+        assert!(!q.has_item_for_relay(r_online, recip, "old_chunk", |s| s.to_string()));
+        assert!(!q.has_item_for_relay(r_online, recip, "text2", |s| s.to_string()));
+
+        let drained = q.take_for(&r_online);
+        let ids: Vec<&str> = drained[0].1.iter().map(|e| e.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["text1", "c0", "c1"]);
     }
 
     #[test]

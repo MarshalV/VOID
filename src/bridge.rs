@@ -372,6 +372,10 @@ struct Inner {
     last_outbox_publish_at: Option<Instant>,
     last_group_sync_retry: Option<Instant>,
     offline_mail_processed: HashSet<String>,
+    /// Envelope IDs of in-progress offline voice/file chunks & metadata (by lowercase transfer_id).
+    /// Only promoted into `offline_mail_processed` once the full attachment is assembled on disk,
+    /// so closing the app mid-download never permanently poisons partial chunks.
+    pending_offline_env_ids: HashMap<String, Vec<String>>,
     pending_offline_voice: HashMap<String, crate::offline_attach::ChunkBin>,
     pending_offline_files: HashMap<String, crate::offline_attach::ChunkBin>,
     pending_incoming_voice: Vec<ChatMessage>,
@@ -442,6 +446,7 @@ impl Inner {
             last_outbox_publish_at: None,
             last_group_sync_retry: None,
             offline_mail_processed: HashSet::new(),
+            pending_offline_env_ids: HashMap::new(),
             pending_offline_voice: HashMap::new(),
             pending_offline_files: HashMap::new(),
             pending_incoming_voice: Vec::new(),
@@ -952,12 +957,35 @@ impl Inner {
         }
     }
 
-    fn note_offline_chunk(&mut self, voice: bool, plaintext: &[u8]) -> bool {
+    fn track_pending_offline_env(&mut self, tid: &str, env_id: &str) {
+        let entry = self
+            .pending_offline_env_ids
+            .entry(tid.to_ascii_lowercase())
+            .or_default();
+        if !entry.iter().any(|id| id == env_id) {
+            entry.push(env_id.to_string());
+        }
+    }
+
+    fn commit_offline_env_ids(&mut self, tid: &str) {
+        if let Some(ids) = self.pending_offline_env_ids.remove(&tid.to_ascii_lowercase()) {
+            self.offline_mail_processed.extend(ids);
+        }
+    }
+
+    fn note_offline_chunk(&mut self, voice: bool, plaintext: &[u8], env_id: &str) -> bool {
+        let chunk_tid = crate::offline_mail::decode_voice_chunk_payload(plaintext)
+            .map(|c| transfer_id_to_hex(&c.transfer_id));
         let step = if voice {
             crate::offline_attach::absorb_chunk(&mut self.pending_offline_voice, plaintext)
         } else {
             crate::offline_attach::absorb_chunk(&mut self.pending_offline_files, plaintext)
         };
+        if step.is_some() {
+            if let Some(ref tid) = chunk_tid {
+                self.track_pending_offline_env(tid, env_id);
+            }
+        }
         match step {
             Some(Some((tid, bytes))) => {
                 if voice {
@@ -973,7 +1001,7 @@ impl Inner {
         }
     }
 
-    fn note_offline_meta(&mut self, msg: ChatMessage) {
+    fn note_offline_meta(&mut self, msg: ChatMessage, env_id: &str) {
         if msg
             .voice
             .as_ref()
@@ -994,6 +1022,7 @@ impl Inner {
         else {
             return;
         };
+        self.track_pending_offline_env(&tid, env_id);
         let held = if voice {
             self.held_offline_voice.contains_key(&tid)
         } else {
@@ -1066,6 +1095,7 @@ impl Inner {
                 return false;
             }
             self.held_offline_voice.remove(&tid);
+            self.commit_offline_env_ids(&tid);
             self.register_voice_path(&tid, dest.display().to_string());
             self.insert_offline_chat(msg);
             return true;
@@ -1083,10 +1113,12 @@ impl Inner {
             || file.size != packed.len() as u64
         {
             self.held_offline_files.remove(&tid);
+            self.pending_offline_env_ids.remove(&tid);
             return true;
         }
         let Ok(bytes) = crate::wire_compress::unpack(&packed) else {
             self.held_offline_files.remove(&tid);
+            self.pending_offline_env_ids.remove(&tid);
             return true;
         };
         let dest =
@@ -1095,6 +1127,7 @@ impl Inner {
             return false;
         }
         self.held_offline_files.remove(&tid);
+        self.commit_offline_env_ids(&tid);
         let path = dest.display().to_string();
         if let Some(ref mut f) = msg.file {
             f.local_path = Some(path.clone());
@@ -1864,8 +1897,7 @@ impl Inner {
                             }
                         }
                         if msg.voice.is_some() || msg.file.is_some() {
-                            self.note_offline_meta(msg);
-                            self.offline_mail_processed.insert(env.message_id);
+                            self.note_offline_meta(msg, &env.message_id);
                             any = true;
                             continue;
                         }
@@ -1903,14 +1935,12 @@ impl Inner {
                         self.offline_mail_processed.insert(env.message_id);
                     }
                     k if k == crate::offline_mail::OFFLINE_VOICE_CHUNK_KIND => {
-                        if self.note_offline_chunk(true, &plaintext) {
-                            self.offline_mail_processed.insert(env.message_id);
+                        if self.note_offline_chunk(true, &plaintext, &env.message_id) {
                             any = true;
                         }
                     }
                     k if k == crate::offline_mail::OFFLINE_FILE_CHUNK_KIND => {
-                        if self.note_offline_chunk(false, &plaintext) {
-                            self.offline_mail_processed.insert(env.message_id);
+                        if self.note_offline_chunk(false, &plaintext, &env.message_id) {
                             any = true;
                         }
                     }
