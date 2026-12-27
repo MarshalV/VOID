@@ -546,11 +546,12 @@ impl Inner {
 
     fn remove_outbox_direct(&mut self, peer: &str, message_id: &str) {
         let before = self.outbox_entries.len();
+        // DirectVoice НЕ снимаем по MessageDelivered (квитанции на JSON-метаданные):
+        // голосовое снимает только drop_mailed_attach после реальной доставки WAV (VoiceAck/FileComplete).
         self.outbox_entries.retain(|e| {
             !matches!(
                 e,
                 OutboxEntry::DirectMessage { peer: p, message_id: id, .. }
-                    | OutboxEntry::DirectVoice { peer: p, message_id: id, .. }
                     if p == peer && id == message_id
             )
         });
@@ -973,9 +974,14 @@ impl Inner {
         }
     }
 
-    fn note_offline_chunk(&mut self, voice: bool, plaintext: &[u8], env_id: &str) -> bool {
-        let chunk_tid = crate::offline_mail::decode_voice_chunk_payload(plaintext)
-            .map(|c| transfer_id_to_hex(&c.transfer_id));
+    fn note_offline_chunk(
+        &mut self,
+        voice: bool,
+        plaintext: &[u8],
+        env_id: &str,
+    ) -> (bool, bool, Option<(usize, u32)>) {
+        let decoded = crate::offline_mail::decode_voice_chunk_payload(plaintext);
+        let chunk_tid = decoded.as_ref().map(|c| transfer_id_to_hex(&c.transfer_id));
         let step = if voice {
             crate::offline_attach::absorb_chunk(&mut self.pending_offline_voice, plaintext)
         } else {
@@ -993,21 +999,31 @@ impl Inner {
                 } else {
                     self.held_offline_files.insert(tid.clone(), bytes);
                 }
-                self.release_offline_meta(&tid, voice);
-                true
+                let completed = self.release_offline_meta(&tid, voice);
+                (true, completed, None)
             }
-            Some(None) => true,
-            None => false,
+            Some(None) => {
+                let progress = chunk_tid.as_deref().and_then(|tid| {
+                    let bins = if voice {
+                        &self.pending_offline_voice
+                    } else {
+                        &self.pending_offline_files
+                    };
+                    bins.get(tid).map(|b| (b.chunks.len(), b.total))
+                });
+                (true, false, progress)
+            }
+            None => (false, false, None),
         }
     }
 
-    fn note_offline_meta(&mut self, msg: ChatMessage, env_id: &str) {
+    fn note_offline_meta(&mut self, msg: ChatMessage, env_id: &str) -> (bool, bool) {
         if msg
             .voice
             .as_ref()
             .is_some_and(|v| v.duration_secs > crate::voice::MAX_VOICE_DURATION_SECS)
         {
-            return;
+            return (false, false);
         }
         let voice = msg.voice.is_some();
         let Some(tid) = msg
@@ -1020,7 +1036,7 @@ impl Inner {
                     .map(|f| f.transfer_id.to_ascii_lowercase())
             })
         else {
-            return;
+            return (false, false);
         };
         self.track_pending_offline_env(&tid, env_id);
         let held = if voice {
@@ -1029,7 +1045,7 @@ impl Inner {
             self.held_offline_files.contains_key(&tid)
         };
         if held && self.finish_offline_meta(msg.clone()) {
-            return;
+            return (true, true);
         }
         if voice {
             if !self.pending_incoming_voice.iter().any(|m| m.id == msg.id) {
@@ -1038,9 +1054,10 @@ impl Inner {
         } else if !self.pending_incoming_files.iter().any(|m| m.id == msg.id) {
             self.pending_incoming_files.push(msg);
         }
+        (true, false)
     }
 
-    fn release_offline_meta(&mut self, tid: &str, voice: bool) {
+    fn release_offline_meta(&mut self, tid: &str, voice: bool) -> bool {
         let ready: Vec<ChatMessage> = if voice {
             self.pending_incoming_voice
                 .iter()
@@ -1068,6 +1085,7 @@ impl Inner {
                 done.push(msg.id);
             }
         }
+        let completed_any = !done.is_empty();
         if voice {
             self.pending_incoming_voice
                 .retain(|m| !done.iter().any(|id| id == &m.id));
@@ -1075,6 +1093,7 @@ impl Inner {
             self.pending_incoming_files
                 .retain(|m| !done.iter().any(|id| id == &m.id));
         }
+        completed_any
     }
 
     fn finish_offline_meta(&mut self, mut msg: ChatMessage) -> bool {
@@ -1097,6 +1116,13 @@ impl Inner {
             self.held_offline_voice.remove(&tid);
             self.commit_offline_env_ids(&tid);
             self.register_voice_path(&tid, dest.display().to_string());
+            if msg.group_id.is_none() {
+                if let Ok(pid) = msg.sender_id.parse::<PeerId>() {
+                    if self.local_peer_id != Some(pid) {
+                        self.note_inbound_peer(pid, &msg.sender_name);
+                    }
+                }
+            }
             self.insert_offline_chat(msg);
             return true;
         }
@@ -1130,7 +1156,15 @@ impl Inner {
         self.commit_offline_env_ids(&tid);
         let path = dest.display().to_string();
         if let Some(ref mut f) = msg.file {
+            f.size = bytes.len() as u64;
             f.local_path = Some(path.clone());
+        }
+        if msg.group_id.is_none() {
+            if let Ok(pid) = msg.sender_id.parse::<PeerId>() {
+                if self.local_peer_id != Some(pid) {
+                    self.note_inbound_peer(pid, &msg.sender_name);
+                }
+            }
         }
         self.register_file_path(&tid, path.clone());
         self.insert_offline_chat(msg);
@@ -1771,6 +1805,9 @@ impl Inner {
         let mut skipped_dup = 0usize;
         let mut opened = 0usize;
         let mut any = false;
+        let mut pending_changed = false;
+        let mut chunk_progress: Option<(usize, u32, bool)> = None;
+        let processed_before = self.offline_mail_processed.len();
         let mut inbound: Vec<(PeerId, String)> = Vec::new();
         let mut group_syncs: Vec<(
             PeerId,
@@ -1897,8 +1934,9 @@ impl Inner {
                             }
                         }
                         if msg.voice.is_some() || msg.file.is_some() {
-                            self.note_offline_meta(msg, &env.message_id);
-                            any = true;
+                            let (changed, completed) = self.note_offline_meta(msg, &env.message_id);
+                            pending_changed |= changed;
+                            any |= completed;
                             continue;
                         }
                         let chat_id = msg
@@ -1935,13 +1973,21 @@ impl Inner {
                         self.offline_mail_processed.insert(env.message_id);
                     }
                     k if k == crate::offline_mail::OFFLINE_VOICE_CHUNK_KIND => {
-                        if self.note_offline_chunk(true, &plaintext, &env.message_id) {
-                            any = true;
+                        let (changed, completed, prog) =
+                            self.note_offline_chunk(true, &plaintext, &env.message_id);
+                        pending_changed |= changed;
+                        any |= completed;
+                        if let Some((got, tot)) = prog {
+                            chunk_progress = Some((got, tot, true));
                         }
                     }
                     k if k == crate::offline_mail::OFFLINE_FILE_CHUNK_KIND => {
-                        if self.note_offline_chunk(false, &plaintext, &env.message_id) {
-                            any = true;
+                        let (changed, completed, prog) =
+                            self.note_offline_chunk(false, &plaintext, &env.message_id);
+                        pending_changed |= changed;
+                        any |= completed;
+                        if let Some((got, tot)) = prog {
+                            chunk_progress = Some((got, tot, false));
                         }
                     }
                     "group_sync" => {
@@ -2002,6 +2048,12 @@ impl Inner {
         for (pid, name) in inbound {
             self.note_inbound_peer(pid, &name);
         }
+        if pending_changed {
+            self.persist_offline_pending();
+        }
+        if self.offline_mail_processed.len() != processed_before {
+            self.persist_vault();
+        }
         if total > 0 {
             tracing::debug!(
                 "VOID: ingest_offline_mailbox total={} skipped_dup={} opened={} new_visible={}",
@@ -2017,6 +2069,9 @@ impl Inner {
                 }
             }
             self.add_status("Получена офлайн-почта".into());
+        } else if let Some((got, tot, voice)) = chunk_progress {
+            let label = if voice { "аудио" } else { "файла" };
+            self.add_status(format!("📥 Загрузка офлайн-{label}: {got}/{tot} чанков"));
         }
     }
 
@@ -2385,6 +2440,50 @@ impl Inner {
         };
         if let Err(e) = Outbox::save(key, &self.outbox_entries) {
             warn!("VOID bridge: persist outbox: {e}");
+        }
+    }
+
+    fn persist_offline_pending(&self) {
+        let Some(ref key) = self.vault_master_key else {
+            return;
+        };
+        let state = crate::offline_pending::OfflinePendingState {
+            pending_offline_env_ids: self.pending_offline_env_ids.clone(),
+            pending_offline_voice: self.pending_offline_voice.clone(),
+            pending_offline_files: self.pending_offline_files.clone(),
+            pending_incoming_voice: self.pending_incoming_voice.clone(),
+            pending_incoming_files: self.pending_incoming_files.clone(),
+            held_offline_voice: self.held_offline_voice.clone(),
+            held_offline_files: self.held_offline_files.clone(),
+        };
+        if let Err(e) = crate::offline_pending::OfflinePendingStore::save(key, &state) {
+            warn!("VOID bridge: persist offline_pending: {e}");
+        }
+    }
+
+    fn restore_offline_pending(&mut self) {
+        let Some(ref key) = self.vault_master_key else {
+            return;
+        };
+        match crate::offline_pending::OfflinePendingStore::load(key) {
+            Ok(state) if !state.is_empty() => {
+                self.pending_offline_env_ids = state.pending_offline_env_ids;
+                self.pending_offline_voice = state.pending_offline_voice;
+                self.pending_offline_files = state.pending_offline_files;
+                self.pending_incoming_voice = state.pending_incoming_voice;
+                self.pending_incoming_files = state.pending_incoming_files;
+                self.held_offline_voice = state.held_offline_voice;
+                self.held_offline_files = state.held_offline_files;
+                info!(
+                    "VOID: восстановлен буфер офлайн-вложений (voice_bins={}, file_bins={}, pending_voice={}, pending_files={})",
+                    self.pending_offline_voice.len(),
+                    self.pending_offline_files.len(),
+                    self.pending_incoming_voice.len(),
+                    self.pending_incoming_files.len(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => warn!("VOID bridge: load offline_pending: {e}"),
         }
     }
 
@@ -4080,8 +4179,9 @@ impl VoidRuntime {
                     g.contact_queues = contact_queues.clone();
                     g.group_mls =
                         crate::group_mls::GroupMls::open(&my_id.to_string(), storage.mls_snapshot.as_ref());
-                                        g.outbox_entries = outbox;
+                    g.outbox_entries = outbox;
                     g.offline_mail_processed = storage.processed_offline_mail_ids.into_iter().collect();
+                    g.restore_offline_pending();
                     g.add_status("Vault разблокирован — сеть запущена".into());
                     if !g.peer_prekeys.is_empty() {
                         let cache: Vec<_> = g.peer_prekeys.iter().map(|(p, k)| (*p, *k)).collect();
@@ -4152,7 +4252,22 @@ impl VoidRuntime {
                                     }
                                 }
                             }
-                            _ => {}
+                            OutboxEntry::DirectVoice { peer, .. }
+                            | OutboxEntry::DirectFile { peer, .. } => {
+                                if let Ok(pid) = peer.parse::<PeerId>() {
+                                    g.ensure_peer_routed(pid);
+                                }
+                            }
+                            OutboxEntry::GroupVoice { members, .. }
+                            | OutboxEntry::GroupFile { members, .. } => {
+                                for m in members {
+                                    if let Ok(pid) = m.parse::<PeerId>() {
+                                        if g.local_peer_id != Some(pid) {
+                                            g.ensure_peer_routed(pid);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     // Bare IP без /p2p/: JoinViaNode только если нет ни одного полного
@@ -4195,8 +4310,9 @@ impl VoidRuntime {
                     g.contact_queues = contact_queues;
                     g.group_mls =
                         crate::group_mls::GroupMls::open(&my_id.to_string(), storage.mls_snapshot.as_ref());
-                                        g.outbox_entries = outbox;
+                    g.outbox_entries = outbox;
                     g.offline_mail_processed = storage.processed_offline_mail_ids.into_iter().collect();
+                    g.restore_offline_pending();
                 }
             }
             VaultUnlockKind::CreateProfile => {
@@ -4757,6 +4873,10 @@ impl VoidRuntime {
                 });
                 g.persist_outbox();
                 g.publish_outbox_to_dht();
+            } else {
+                g.add_status(format!(
+                    "ℹ️ Файл «{filename}» > 8 МБ — передастся при подключении участников онлайн"
+                ));
             }
             if let Some(tx) = &g.command_tx {
                 let _ = tx.try_send(UICommand::SendGroupFile {
@@ -4814,6 +4934,10 @@ impl VoidRuntime {
                 });
                 g.persist_outbox();
                 g.publish_outbox_to_dht();
+            } else {
+                g.add_status(format!(
+                    "ℹ️ Файл «{filename}» > 8 МБ — передастся при подключении собеседника онлайн"
+                ));
             }
             if let Some(tx) = &g.command_tx {
                 let _ = tx.try_send(UICommand::EnsureChatSession(peer));
@@ -5487,6 +5611,7 @@ impl VoidRuntime {
             let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.persist_journal();
             g.persist_outbox();
+            g.persist_offline_pending();
             g.persist_vault();
             (g.build_offline_publish_items(), g.command_tx.clone())
         };

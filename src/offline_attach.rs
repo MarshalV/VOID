@@ -109,6 +109,7 @@ pub(crate) fn push_offline_chunks(
     true
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ChunkBin {
     pub total: u32,
     pub total_size: u32,
