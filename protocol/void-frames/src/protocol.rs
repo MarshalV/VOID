@@ -974,17 +974,41 @@ pub fn encode_v2_mailbox(
     reply_to: Option<PeerId>,
     reply_hops: &[(PeerId, [u8; 32])],
 ) -> Option<Vec<u8>> {
+    encode_v2_mailbox_inner(packet, token, reply_to, reply_hops, false)
+}
+
+/// Tag 6: `u32le` CBOR кадра (без ×3.6 JSON-раздутия бинарного `ct`), token, адрес ответа и hop'ы обратно.
+pub fn encode_v2_mailbox_cbor(
+    packet: &V1Packet,
+    token: &[u8; 16],
+    reply_to: Option<PeerId>,
+    reply_hops: &[(PeerId, [u8; 32])],
+) -> Option<Vec<u8>> {
+    encode_v2_mailbox_inner(packet, token, reply_to, reply_hops, true)
+}
+
+fn encode_v2_mailbox_inner(
+    packet: &V1Packet,
+    token: &[u8; 16],
+    reply_to: Option<PeerId>,
+    reply_hops: &[(PeerId, [u8; 32])],
+    use_cbor: bool,
+) -> Option<Vec<u8>> {
     if !mailbox_mail_packet(packet) || reply_hops.len() > 3 {
         return None;
     }
-    let json = serde_json::to_vec(packet).ok()?;
-    if json.len() > u32::MAX as usize {
+    let body = if use_cbor {
+        cbor4ii::serde::to_vec(Vec::new(), packet).ok()?
+    } else {
+        serde_json::to_vec(packet).ok()?
+    };
+    if body.len() > u32::MAX as usize {
         return None;
     }
-    let mut v = Vec::with_capacity(1 + 4 + json.len() + 16 + 64);
-    v.push(4);
-    v.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    v.extend_from_slice(&json);
+    let mut v = Vec::with_capacity(1 + 4 + body.len() + 16 + 64);
+    v.push(if use_cbor { 6 } else { 4 });
+    v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v.extend_from_slice(&body);
     v.extend_from_slice(token);
     match reply_to {
         Some(peer) => {
@@ -1005,16 +1029,30 @@ pub fn encode_v2_mailbox(
 }
 
 pub fn decode_v2_mailbox(buf: &[u8]) -> Option<(V1Packet, MailboxOnionRoute)> {
-    if *buf.first()? != 4 {
-        return None;
-    }
+    let (packet, route, _) = decode_v2_mailbox_with_cbor(buf)?;
+    Some((packet, route))
+}
+
+/// Декодирует Tag 4 (JSON) или Tag 6 (CBOR). Третий элемент — `true` для CBOR.
+pub fn decode_v2_mailbox_with_cbor(buf: &[u8]) -> Option<(V1Packet, MailboxOnionRoute, bool)> {
+    let tag = *buf.first()?;
+    let is_cbor = match tag {
+        4 => false,
+        6 => true,
+        _ => return None,
+    };
     let n = u32::from_le_bytes(buf.get(1..5)?.try_into().ok()?) as usize;
-    let json_end = 5usize.checked_add(n)?;
-    let packet: V1Packet = serde_json::from_slice(buf.get(5..json_end)?).ok()?;
+    let body_end = 5usize.checked_add(n)?;
+    let raw = buf.get(5..body_end)?;
+    let packet: V1Packet = if is_cbor {
+        cbor4ii::serde::from_slice(raw).ok()?
+    } else {
+        serde_json::from_slice(raw).ok()?
+    };
     if !mailbox_mail_packet(&packet) {
         return None;
     }
-    let mut i = json_end;
+    let mut i = body_end;
     let token = buf.get(i..i + 16)?.try_into().ok()?;
     i += 16;
     let reply_to = read_peer_at(buf, &mut i).ok()?;
@@ -1025,7 +1063,7 @@ pub fn decode_v2_mailbox(buf: &[u8]) -> Option<(V1Packet, MailboxOnionRoute)> {
     }
     let mut reply_hops = Vec::with_capacity(nh);
     for _ in 0..nh {
-        let peer = read_peer_at(buf, &mut i).ok()?.filter(|id| id.to_bytes().len() > 0)?;
+        let peer = read_peer_at(buf, &mut i).ok()?.filter(|id| !id.to_bytes().is_empty())?;
         let pk = buf.get(i..i + 32)?.try_into().ok()?;
         i += 32;
         reply_hops.push((peer, pk));
@@ -1040,6 +1078,7 @@ pub fn decode_v2_mailbox(buf: &[u8]) -> Option<(V1Packet, MailboxOnionRoute)> {
             reply_to,
             reply_hops,
         },
+        is_cbor,
     ))
 }
 
@@ -1153,7 +1192,7 @@ pub fn decode_v2_mail(buf: &[u8]) -> Option<V2Mail> {
                 ciphertext: buf[3 + n..].to_vec(),
             })
         }
-        4 => {
+        4 | 6 => {
             let (packet, _) = decode_v2_mailbox(buf)?;
             Some(V2Mail::Mailbox { packet })
         }
@@ -1217,6 +1256,28 @@ pub fn wrap_mailbox_onion(
     token: [u8; 16],
     reply_to: PeerId,
 ) -> Option<V1Packet> {
+    wrap_mailbox_onion_encoded(hops, dest, inner, token, reply_to, false)
+}
+
+/// То же, но в CBOR (Tag 6) — бинарный `ct` не раздувается в 3.6×.
+pub fn wrap_mailbox_onion_cbor(
+    hops: &[(PeerId, [u8; 32])],
+    dest: PeerId,
+    inner: &V1Packet,
+    token: [u8; 16],
+    reply_to: PeerId,
+) -> Option<V1Packet> {
+    wrap_mailbox_onion_encoded(hops, dest, inner, token, reply_to, true)
+}
+
+fn wrap_mailbox_onion_encoded(
+    hops: &[(PeerId, [u8; 32])],
+    dest: PeerId,
+    inner: &V1Packet,
+    token: [u8; 16],
+    reply_to: PeerId,
+    use_cbor: bool,
+) -> Option<V1Packet> {
     if !is_mailbox_onion_packet(inner) || hops.len() < 2 {
         return None;
     }
@@ -1229,7 +1290,7 @@ pub fn wrap_mailbox_onion(
         return None;
     }
     let reply_hops: Vec<(PeerId, [u8; 32])> = forward.iter().rev().cloned().collect();
-    let mail = encode_v2_mailbox(inner, &token, Some(reply_to), &reply_hops)?;
+    let mail = encode_v2_mailbox_inner(inner, &token, Some(reply_to), &reply_hops, use_cbor)?;
     seal_mailbox_cell(hops, dest, &mail)
 }
 
@@ -1241,6 +1302,17 @@ pub fn wrap_mailbox_reply(
     token: [u8; 16],
 ) -> Option<V1Packet> {
     let mail = encode_v2_mailbox(inner, &token, None, &[])?;
+    seal_mailbox_cell(hops, dest, &mail)
+}
+
+/// Ответ ящика в CBOR (Tag 6): в одну 64 KiB ячейку влезает до 4 чанков вместо 1.
+pub fn wrap_mailbox_reply_cbor(
+    hops: &[(PeerId, [u8; 32])],
+    dest: PeerId,
+    inner: &V1Packet,
+    token: [u8; 16],
+) -> Option<V1Packet> {
+    let mail = encode_v2_mailbox_cbor(inner, &token, None, &[])?;
     seal_mailbox_cell(hops, dest, &mail)
 }
 

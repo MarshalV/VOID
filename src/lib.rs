@@ -14,6 +14,7 @@ pub(crate) mod logging;
 pub(crate) mod metadata_strip;
 pub(crate) mod network;
 pub(crate) mod offline_attach;
+pub(crate) mod offline_pending;
 pub(crate) mod offline_publish;
 pub(crate) mod outbox;
 pub(crate) mod paths;
