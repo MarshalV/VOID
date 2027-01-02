@@ -2831,15 +2831,8 @@ fn seal_and_publish_offline_batch(
         let tracked = outbound_mailbox_stores
             .values()
             .any(|e| Arc::ptr_eq(&e.handoff, h))
-<<<<<<< HEAD
+            || mailbox_onion_has_handoff(h)
             || pending_store_has_handoff(h);
-=======
-<<<<<<< HEAD
-            || mailbox_onion_has_handoff(h);
-=======
-            || pending_store_has_handoff(h);
->>>>>>> master
->>>>>>> onion_fix
         let queued = pending_relay_gates.values().any(|g| Arc::ptr_eq(g, h));
         if !tracked && !queued && !accept_dht_as_full_handoff(&sealed, allow_dht) {
             warn!("VOID: нет bootstrap-ноды для offline (после prekey)");
@@ -3004,10 +2997,14 @@ fn pending_store_has_handoff(handoff: &Arc<ActiveHandoff>) -> bool {
     })
 }
 
-fn pending_store_has_recipient(recipient: PeerId) -> bool {
-    pending_store_queue()
-        .iter()
-        .any(|q| q.recipient == recipient)
+fn pending_store_has_item_for_dest(dest: PeerId, recipient: PeerId, item_id: &str) -> bool {
+    pending_store_queue().iter().any(|q| {
+        q.dest == dest
+            && q.recipient == recipient
+            && q.outer_ids
+                .iter()
+                .any(|oid| resolve_outer_item_id(oid) == item_id)
+    })
 }
 
 fn pending_store_fail_for_dest(dest: PeerId, store_track: &MailboxStoreTrack) {
@@ -3028,7 +3025,8 @@ fn pending_store_fail_for_dest(dest: PeerId, store_track: &MailboxStoreTrack) {
     }
     for h in dropped {
         let still = store_track.values().any(|e| Arc::ptr_eq(&e.handoff, &h))
-            || pending_store_has_handoff(&h);
+            || pending_store_has_handoff(&h)
+            || mailbox_onion_has_handoff(&h);
         if !still {
             h.note_fail();
         }
@@ -3088,6 +3086,7 @@ fn pump_mailbox_stores(
             item.outer_ids,
             item.dest,
             item.queue_fallback,
+            None,
         );
     }
 }
@@ -3294,7 +3293,6 @@ fn fanout_relay_mail(
 
 /// Разослать офлайн-почту bootstrap-нодам. Если нода ещё не connected —
 /// dial + очередь (раньше был dial-and-forget → mail терялся при выходе).
-const MAX_INFLIGHT_MAILBOX_STORES_PER_DEST: usize = 8;
 const ONION_MAILBOX_MAX_JSON_BYTES: usize = 58 * 1024;
 
 fn track_mailbox_rr(
@@ -3302,44 +3300,25 @@ fn track_mailbox_rr(
     store_track: &mut MailboxStoreTrack,
     handoff: &Option<Arc<ActiveHandoff>>,
     recipient: PeerId,
-<<<<<<< HEAD
     message_ids: Vec<String>,
-=======
-<<<<<<< HEAD
-    env: OfflineEnvelope,
-=======
-    message_ids: Vec<String>,
->>>>>>> master
->>>>>>> onion_fix
     dest: PeerId,
     queue_fallback: Option<([u8; 32], OfflineEnvelope)>,
+    onion_env: Option<OfflineEnvelope>,
 ) {
-    let message_id = env.message_id.clone();
     if let Some(token) = mailbox_onion_rr_token(&rid) {
-<<<<<<< HEAD
-        mailbox_onion_insert(
-            token,
-            MailboxOnionWait::Store {
-                handoff: handoff.clone(),
-                message_id,
-                dest,
-                recipient,
-                env,
-            },
-        );
-=======
-        if let Some(h) = handoff {
-            if let Some(message_id) = message_ids.into_iter().next() {
-                mailbox_onion_insert(
-                    token,
-                    MailboxOnionWait::Store {
-                        handoff: h.clone(),
-                        message_id,
-                    },
-                );
-            }
+        if let Some(env) = onion_env {
+            let message_id = env.message_id.clone();
+            mailbox_onion_insert(
+                token,
+                MailboxOnionWait::Store {
+                    handoff: handoff.clone(),
+                    message_id,
+                    dest,
+                    recipient,
+                    env,
+                },
+            );
         }
->>>>>>> master
         return;
     }
     if let Some(h) = handoff {
@@ -3356,11 +3335,6 @@ fn track_mailbox_rr(
     }
 }
 
-<<<<<<< HEAD
-/// Прямой `OfflineMailboxStore` шлём пачками (до 16 конвертов / 384 КиБ `ct`);
-/// `QueueStore` (64 КиБ бакет) и onion v2 — по одному конверту на запрос.
-=======
-<<<<<<< HEAD
 fn envelope_fits_mailbox_onion_for(dest: PeerId, packet: &V1Packet) -> bool {
     if peer_supports_mbox_cbor(dest) {
         crate::protocol::encode_v1_packet(packet, crate::protocol::WireEncoding::Cbor)
@@ -3377,14 +3351,9 @@ fn envelope_fits_mailbox_onion(packet: &V1Packet) -> bool {
         .unwrap_or(false)
 }
 
-/// Один конверт — один RR. Если до ящика есть onion entry, кадр уходит туда, не на сам ящик.
-/// Ограничиваем число одновременных отправок на одну ноду (`MAX_INFLIGHT_MAILBOX_STORES_PER_DEST`),
-/// чтобы большой outbox не забивал yamux (`TooManyStreams`).
-=======
-/// Прямой `OfflineMailboxStore` шлём пачками (до 16 конвертов / 384 КиБ `ct`);
-/// `QueueStore` (64 КиБ бакет) и onion v2 — по одному конверту на запрос.
->>>>>>> master
->>>>>>> onion_fix
+/// Если до ящика есть 2+/3-хопный mailbox onion и конверт влезает в ячейку (включая CBOR Tag 6),
+/// отправляем через onion. Иначе прямой `OfflineMailboxStore` шлём пачками (до 16 конвертов /
+/// 384 КиБ `ct`) через `pending_store_queue`, а `QueueStore` (64 КиБ бакет) — по одному конверту.
 fn dispatch_mailbox_stores(
     swarm: &mut libp2p::Swarm<ChatBehaviour>,
     dest: PeerId,
@@ -3416,58 +3385,36 @@ fn dispatch_mailbox_stores(
     let mut queued = Vec::new();
     let mut direct_legacy: Vec<OfflineEnvelope> = Vec::new();
     for env in envelopes {
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
-        if in_flight >= MAX_INFLIGHT_MAILBOX_STORES_PER_DEST {
-            queued.push(env.clone());
-            continue;
-        }
         let packet = peer_mailbox_packet(&recip, env);
         // При наличии 2+ живых нод с v2-дескрипторами отправляем офлайн-почту
         // через 2+/3-хопный mailbox onion даже к напрямую подключённой ноде,
         // чтобы ящик не видел IP/PeerId отправителя.
         if ready && envelope_fits_mailbox_onion_for(dest, &packet) {
+            if in_flight >= MAX_INFLIGHT_MAILBOX_STORES_PER_DEST {
+                queued.push(env.clone());
+                continue;
+            }
             if let Some(rid) = send_v1_to_peer(swarm, dest, packet.clone()) {
                 track_mailbox_rr(
                     rid,
                     store_track,
                     handoff,
                     recipient,
-                    env.clone(),
+                    vec![env.message_id.clone()],
                     dest,
                     None,
+                    Some(env.clone()),
                 );
                 in_flight += 1;
                 continue;
             }
         }
-=======
->>>>>>> master
->>>>>>> onion_fix
         if connected {
             if let Some(g) = active_grant {
                 if let Some(extra) = queue_store_packet(env, Some(g)) {
                     if queue_only {
-<<<<<<< HEAD
                         pending_store_queue().push_back(QueuedMailboxStore {
                             dest,
-=======
-<<<<<<< HEAD
-                        track_mailbox_rr(
-                            rid,
-                            store_track,
-                            handoff,
-                            recipient,
-                            env.clone(),
-                            dest,
-                            Some((g.queue_id, env.clone())),
-                        );
-                        in_flight += 1;
-=======
-                        pending_store_queue().push_back(QueuedMailboxStore {
-                            dest,
->>>>>>> onion_fix
                             recipient,
                             packet: extra,
                             outer_ids: vec![env.message_id.clone()],
@@ -3475,10 +3422,6 @@ fn dispatch_mailbox_stores(
                             queue_fallback: Some((g.queue_id, env.clone())),
                             log_direct_batch: false,
                         });
-<<<<<<< HEAD
-=======
->>>>>>> master
->>>>>>> onion_fix
                         continue;
                     }
                     pending_store_queue().push_back(QueuedMailboxStore {
@@ -3492,54 +3435,9 @@ fn dispatch_mailbox_stores(
                     });
                 }
             }
-<<<<<<< HEAD
             direct_legacy.push(env.clone());
             continue;
         }
-=======
-<<<<<<< HEAD
-            let ds = dest.to_string();
-            let mid = &env.message_id[..8.min(env.message_id.len())];
-            debug!(
-                "[mailbox] 📦 OfflineMailboxStore → {} (получатель {}, msg {})",
-                &ds[..16.min(ds.len())],
-                &recip[..16.min(recip.len())],
-                mid
-            );
-            let rid = rr_send(swarm, &dest, packet);
-            track_mailbox_rr(
-                rid,
-                store_track,
-                handoff,
-                recipient,
-                env.clone(),
-                dest,
-                None,
-            );
-            in_flight += 1;
-            continue;
-        }
-=======
-            direct_legacy.push(env.clone());
-            continue;
-        }
->>>>>>> onion_fix
-        let packet = peer_mailbox_packet(&recip, env);
-        if ready {
-            if let Some(rid) = send_v1_to_peer(swarm, dest, packet.clone()) {
-                track_mailbox_rr(
-                    rid,
-                    store_track,
-                    handoff,
-                    recipient,
-                    vec![env.message_id.clone()],
-                    dest,
-                    None,
-                );
-                continue;
-            }
-        }
->>>>>>> master
         queued.push(env.clone());
     }
     if !direct_legacy.is_empty() {
@@ -3602,8 +3500,11 @@ fn fanout_relay_to_bootstraps(
                 let already_inflight = store_track.values().any(|e| {
                     e.dest == *pid
                         && e.recipient == recipient
-                        && resolve_outer_item_id(&e.outer_id) == item_id
-                }) || mailbox_onion_has_item_for_dest(*pid, recipient, &item_id);
+                        && e.outer_ids
+                            .iter()
+                            .any(|oid| resolve_outer_item_id(oid) == item_id)
+                }) || pending_store_has_item_for_dest(*pid, recipient, &item_id)
+                    || mailbox_onion_has_item_for_dest(*pid, recipient, &item_id);
                 !already_stored && !already_inflight
             })
             .cloned()
@@ -3840,19 +3741,12 @@ fn query_relay_mailbox(
             nonce: [0u8; 32],
             sig: Vec::new(),
         };
-<<<<<<< HEAD
         for peer in direct_boot {
-=======
-        for peer in boot {
             // Не плодим параллельные OfflineMailboxQuery к той же ноде, пока
             // предыдущий запрос ещё в полёте (при нагрузке это забивает yamux и даёт Timeout).
             if pending_direct_queries.values().any(|p| *p == peer) {
                 continue;
             }
-<<<<<<< HEAD
-=======
->>>>>>> master
->>>>>>> onion_fix
             let short = peer.to_string();
             debug!(
                 "[mailbox] 📨 OfflineMailboxQuery → {}",
@@ -7635,15 +7529,7 @@ pub async fn run_chat_network(
                                                     .is_some())
                                         })
                                         .collect();
-<<<<<<< HEAD
-                                    let mut batch: Vec<_> = batch
-=======
-<<<<<<< HEAD
                                     let need_store: Vec<_> = batch
-=======
-                                    let mut batch: Vec<_> = batch
->>>>>>> master
->>>>>>> onion_fix
                                         .into_iter()
                                         .filter(|item| {
                                             let Some(nodes) = stored_mail_ids
@@ -7662,14 +7548,11 @@ pub async fn run_chat_network(
                                         recip_done(true);
                                         continue;
                                     }
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
                                     // Filter out items already in-flight or queued on EVERY
                                     // currently reachable bootstrap. Offline/unreachable bootstraps
                                     // in `pending_relay` must NEVER block publishing new messages
                                     // to live bootstraps!
-                                    let batch: Vec<_> = need_store
+                                    let mut batch: Vec<_> = need_store
                                         .into_iter()
                                         .filter(|item| {
                                             if reachable_boots.is_empty() {
@@ -7686,9 +7569,16 @@ pub async fn run_chat_network(
                                                     outbound_mailbox_stores.values().any(|e| {
                                                         e.dest == *b
                                                             && e.recipient == recipient
-                                                            && resolve_outer_item_id(&e.outer_id)
-                                                                == item.message_id
+                                                            && e.outer_ids.iter().any(|oid| {
+                                                                resolve_outer_item_id(oid)
+                                                                    == item.message_id
+                                                            })
                                                     });
+                                                let queued_store = pending_store_has_item_for_dest(
+                                                    *b,
+                                                    recipient,
+                                                    &item.message_id,
+                                                );
                                                 let inflight_onion =
                                                     mailbox_onion_has_item_for_dest(
                                                         *b,
@@ -7701,7 +7591,10 @@ pub async fn run_chat_network(
                                                     &item.message_id,
                                                     resolve_outer_item_id,
                                                 );
-                                                !inflight_rr && !inflight_onion && !queued_live
+                                                !inflight_rr
+                                                    && !queued_store
+                                                    && !inflight_onion
+                                                    && !queued_live
                                             })
                                         })
                                         .collect();
@@ -7709,6 +7602,7 @@ pub async fn run_chat_network(
                                         recip_done(false);
                                         continue;
                                     }
+                                    prioritize_offline_outbox_items(&mut batch);
                                     // If a PrekeyGet is already in flight for this recipient, merge
                                     // any newly arrived items into it instead of dropping them.
                                     let mut merged_into_prekey = false;
@@ -7726,18 +7620,6 @@ pub async fn run_chat_network(
                                         }
                                     }
                                     if merged_into_prekey {
-=======
->>>>>>> onion_fix
-                                    prioritize_offline_outbox_items(&mut batch);
-                                    let busy = outbound_prekey_gets
-                                        .values()
-                                        .any(|(r, _, _)| *r == recipient)
-                                        || outbound_mailbox_stores
-                                            .values()
-                                            .any(|e| e.recipient == recipient)
-                                        || pending_store_has_recipient(recipient);
-                                    if busy {
->>>>>>> master
                                         recip_done(false);
                                         continue;
                                     }
@@ -9892,7 +9774,6 @@ pub async fn run_chat_network(
                                                     now,
                                                     entry.outer_ids.len(),
                                                     first
-<<<<<<< HEAD
                                                 );
                                                 for outer_id in entry.outer_ids {
                                                     let item_id = resolve_outer_item_id(&outer_id);
@@ -9906,27 +9787,6 @@ pub async fn run_chat_network(
                                                     &mut swarm,
                                                     &mut outbound_mailbox_stores,
                                                 );
-=======
-                                                );
-                                                for outer_id in entry.outer_ids {
-                                                    let item_id = resolve_outer_item_id(&outer_id);
-                                                    stored_mail_ids
-                                                        .entry((entry.recipient, item_id))
-                                                        .or_default()
-                                                        .insert(entry.dest);
-                                                    entry.handoff.note_store_ack(&outer_id);
-                                                }
-                                                pump_mailbox_stores(
-                                                    &mut swarm,
-                                                    &mut outbound_mailbox_stores,
-                                                );
-<<<<<<< HEAD
-                                                let item_id = resolve_outer_item_id(&entry.outer_id);
-                                                stored_mail_ids
-                                                    .entry((entry.recipient, item_id))
-                                                    .or_default()
-                                                    .insert(entry.dest);
-                                                entry.handoff.note_store_ack(&entry.outer_id);
                                                 flush_pending_relay_for_peer(
                                                     &mut swarm,
                                                     &mut pending_relay,
@@ -9935,9 +9795,6 @@ pub async fn run_chat_network(
                                                     entry.dest,
                                                     &write_grants,
                                                 );
-=======
->>>>>>> master
->>>>>>> onion_fix
                                                 // Ящик принял конверт — это НЕ доставка
                                                 // собеседнику. ✓ только с live Encrypted Ack,
                                                 // иначе pending_sends снимается, а пир online
@@ -10858,18 +10715,9 @@ pub async fn run_chat_network(
                                         }
                                         handoff.map(|handoff| MailboxStoreEntry {
                                             handoff,
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
                                             recipient,
-                                            outer_id: message_id,
-                                            dest,
-=======
->>>>>>> onion_fix
-                                            recipient: local_peer_id,
                                             outer_ids: vec![message_id],
-                                            dest: peer,
->>>>>>> master
+                                            dest,
                                             queue_fallback: None,
                                         })
                                     }
@@ -11361,11 +11209,6 @@ pub async fn run_chat_network(
                             reconnect_queue.remove(&peer_id);
                             bootstrap_fail_streak.remove(&peer_id);
                             peer_ping_fail_streak.remove(&peer_id);
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
-=======
->>>>>>> onion_fix
                             bootstrap_rr_timeout_streak.remove(&peer_id);
                             flush_pending_relay_for_peer(
                                 &mut swarm,
@@ -11375,8 +11218,6 @@ pub async fn run_chat_network(
                                 peer_id,
                                 &write_grants,
                             );
-
->>>>>>> master
                             // Определяем, идёт ли соединение через relay.
                             let is_relay_conn = match endpoint {
                                 libp2p::core::ConnectedPoint::Dialer { address, .. } => {

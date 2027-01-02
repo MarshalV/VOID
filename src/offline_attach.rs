@@ -2,14 +2,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-<<<<<<< HEAD
-use std::time::UNIX_EPOCH;
-=======
-<<<<<<< HEAD
-=======
-use std::time::UNIX_EPOCH;
->>>>>>> master
->>>>>>> onion_fix
 
 use libp2p::PeerId;
 
@@ -29,24 +21,9 @@ pub(crate) fn blake_hex(data: &[u8]) -> String {
         .collect()
 }
 
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
 fn file_wire_cache() -> &'static Mutex<HashMap<(String, u64, u64), Vec<u8>>> {
     static CACHE: OnceLock<Mutex<HashMap<(String, u64, u64), Vec<u8>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-=======
->>>>>>> onion_fix
-fn offline_file_cache() -> std::sync::MutexGuard<'static, HashMap<(String, String, u64, u128), Vec<u8>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String, u64, u128), Vec<u8>>>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-<<<<<<< HEAD
-=======
->>>>>>> master
->>>>>>> onion_fix
 }
 
 /// Байты, которые уйдут в конверт. Кэш `*.vfc` читается только с ключом.
@@ -61,9 +38,6 @@ pub(crate) fn load_offline_file(
         let mtime = m
             .modified()
             .ok()
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
@@ -74,20 +48,6 @@ pub(crate) fn load_offline_file(
             if let Some(hit) = g.get(cid) {
                 return Some(hit.clone());
             }
-=======
->>>>>>> onion_fix
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        (path.to_string(), filename.to_string(), m.len(), mtime)
-    });
-    if let Some(ref k) = cache_id {
-        if let Some(hit) = offline_file_cache().get(k) {
-            return Some(hit.clone());
-<<<<<<< HEAD
-=======
->>>>>>> master
->>>>>>> onion_fix
         }
     }
     let raw = if file_transfer::is_under_file_cache(p) {
@@ -106,9 +66,6 @@ pub(crate) fn load_offline_file(
     if wire.len() as u64 > OFFLINE_FILE_MAX_BYTES {
         None
     } else {
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
         if let Some(cid) = cache_id {
             if let Ok(mut g) = file_wire_cache().lock() {
                 if g.len() >= 16 {
@@ -116,18 +73,6 @@ pub(crate) fn load_offline_file(
                 }
                 g.insert(cid, wire.clone());
             }
-=======
->>>>>>> onion_fix
-        if let Some(k) = cache_id {
-            let mut g = offline_file_cache();
-            if g.len() >= 16 {
-                g.clear();
-            }
-            g.insert(k, wire.clone());
-<<<<<<< HEAD
-=======
->>>>>>> master
->>>>>>> onion_fix
         }
         Some(wire)
     }

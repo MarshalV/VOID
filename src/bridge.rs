@@ -4255,8 +4255,6 @@ impl VoidRuntime {
                                     if let Ok(pid) = m.parse::<PeerId>() {
                                         if g.local_peer_id != Some(pid) && routed_on_boot.insert(pid)
                                         {
-<<<<<<< HEAD
-=======
                                             g.ensure_peer_routed(pid);
                                         }
                                     }
@@ -4265,15 +4263,17 @@ impl VoidRuntime {
                             OutboxEntry::DirectVoice { peer, .. }
                             | OutboxEntry::DirectFile { peer, .. } => {
                                 if let Ok(pid) = peer.parse::<PeerId>() {
-                                    g.ensure_peer_routed(pid);
+                                    if routed_on_boot.insert(pid) {
+                                        g.ensure_peer_routed(pid);
+                                    }
                                 }
                             }
                             OutboxEntry::GroupVoice { members, .. }
                             | OutboxEntry::GroupFile { members, .. } => {
                                 for m in members {
                                     if let Ok(pid) = m.parse::<PeerId>() {
-                                        if g.local_peer_id != Some(pid) {
->>>>>>> onion_fix
+                                        if g.local_peer_id != Some(pid) && routed_on_boot.insert(pid)
+                                        {
                                             g.ensure_peer_routed(pid);
                                         }
                                     }
